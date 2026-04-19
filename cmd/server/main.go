@@ -15,12 +15,17 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/webrtc/v4"
 
+	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/hamlib"
 )
 
@@ -176,6 +181,13 @@ type inMsg struct {
 // Server
 // ---------------------------------------------------------------------------
 
+// iceServerJSON is the JSON-friendly representation sent to the browser.
+type iceServerJSON struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
 type server struct {
 	rig    *hamlib.Rig
 	hub    *hub
@@ -184,6 +196,15 @@ type server struct {
 	mu     sync.Mutex // serialises rig access
 
 	pttOn bool // cached PTT state, used to decide which meters to poll
+
+	// Audio session management
+	captureIdx  int
+	playbackIdx int
+	iceServers  []webrtc.ICEServer
+
+	audioMu        sync.Mutex
+	webrtcSession  *audio.WebRTCSession
+	wsAudioSession *audio.WSSession
 }
 
 // pollQuick reads fast-changing state (freq, PTT, S-meter, TX meters)
@@ -442,10 +463,132 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
+// Audio session management
+// ---------------------------------------------------------------------------
+
+// stopAllAudioSessions stops any active WebRTC or WebSocket audio session.
+// Caller must hold audioMu.
+func (s *server) stopAllAudioSessions() {
+	if s.webrtcSession != nil {
+		s.webrtcSession.Stop()
+		s.webrtcSession = nil
+	}
+	if s.wsAudioSession != nil {
+		s.wsAudioSession.Stop()
+		s.wsAudioSession = nil
+	}
+}
+
+func (s *server) handleAudioConfig(w http.ResponseWriter, r *http.Request) {
+	var jsServers []iceServerJSON
+	for _, srv := range s.iceServers {
+		js := iceServerJSON{URLs: srv.URLs}
+		if srv.Username != "" {
+			js.Username = srv.Username
+			js.Credential = srv.Credential.(string)
+		}
+		jsServers = append(jsServers, js)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"iceServers": jsServers,
+	})
+}
+
+func (s *server) handleAudioOffer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var offer webrtc.SessionDescription
+	if err := json.NewDecoder(r.Body).Decode(&offer); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to parse offer: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	s.audioMu.Lock()
+	s.stopAllAudioSessions()
+
+	session, err := audio.NewWebRTCSession(s.captureIdx, s.playbackIdx, s.iceServers)
+	if err != nil {
+		s.audioMu.Unlock()
+		http.Error(w, fmt.Sprintf("Failed to create session: %v", err), http.StatusInternalServerError)
+		return
+	}
+	s.webrtcSession = session
+	s.audioMu.Unlock()
+
+	answer, err := session.HandleOffer(offer)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to handle offer: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	if err := session.Start(); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to start session: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(answer)
+}
+
+func (s *server) handleAudioDisconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.audioMu.Lock()
+	s.stopAllAudioSessions()
+	s.audioMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status":"disconnected"}`))
+}
+
+func (s *server) handleAudioWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := audio.WSUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[WS-Audio] Upgrade error: %v", err)
+		return
+	}
+
+	s.audioMu.Lock()
+	s.stopAllAudioSessions()
+
+	wsSession, err := audio.NewWSSession(conn, s.captureIdx, s.playbackIdx)
+	if err != nil {
+		s.audioMu.Unlock()
+		log.Printf("[WS-Audio] Failed to create session: %v", err)
+		conn.Close()
+		return
+	}
+	s.wsAudioSession = wsSession
+	s.audioMu.Unlock()
+
+	log.Println("[WS-Audio] Client connected")
+
+	// Run blocks until connection closes
+	wsSession.Run()
+
+	s.audioMu.Lock()
+	if s.wsAudioSession == wsSession {
+		s.wsAudioSession = nil
+	}
+	s.audioMu.Unlock()
+
+	log.Println("[WS-Audio] Client disconnected")
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 func main() {
+	// Rig flags
 	model := flag.Uint("model", uint(hamlib.ModelDummy), "Hamlib rig model ID")
 	port := flag.String("port", "", "Serial port or network address")
 	listen := flag.String("listen", ":8080", "HTTP listen address")
@@ -453,9 +596,46 @@ func main() {
 	slowMs := flag.Int("slow-poll", 5000, "Slow polling interval in ms (mode, VFO, funcs, levels)")
 	debug := flag.Int("debug", hamlib.DebugNone, "Hamlib debug level (0-5)")
 	staticDir := flag.String("static", "./web", "Path to static web files")
+
+	// Audio flags
+	listDevices := flag.Bool("list-devices", false, "List available audio devices and exit")
+	captureIdx := flag.Int("capture", -1, "Capture (microphone) device index (-1 = default)")
+	playbackIdx := flag.Int("playback", -1, "Playback (speaker) device index (-1 = default)")
+	stunURL := flag.String("stun", "stun:stun.cloudflare.com:3478", "STUN server URL")
+	turnURL := flag.String("turn-url", "", "TURN server URL (e.g. turn:example.com:3478)")
+	turnUser := flag.String("turn-user", "", "TURN server username")
+	turnPass := flag.String("turn-pass", "", "TURN server password")
+
 	flag.Parse()
 
+	// List audio devices mode
+	if *listDevices {
+		if err := audio.ListDevices(); err != nil {
+			log.Fatal(err)
+		}
+		os.Exit(0)
+	}
+
 	hamlib.SetDebugLevel(*debug)
+
+	// Build ICE servers
+	var iceServers []webrtc.ICEServer
+	if *stunURL != "" {
+		iceServers = append(iceServers, webrtc.ICEServer{
+			URLs: []string{*stunURL},
+		})
+	}
+	if *turnURL != "" {
+		iceServers = append(iceServers, webrtc.ICEServer{
+			URLs:           []string{*turnURL},
+			Username:       *turnUser,
+			Credential:     *turnPass,
+			CredentialType: webrtc.ICECredentialTypePassword,
+		})
+	}
+	for _, s := range iceServers {
+		log.Printf("ICE server: %v", s.URLs)
+	}
 
 	// Open rig
 	var rig *hamlib.Rig
@@ -471,12 +651,16 @@ func main() {
 	defer rig.Close()
 
 	log.Printf("Rig opened: model=%d info=%q", *model, rig.GetInfo())
+	log.Printf("Audio config: capture=%d, playback=%d (use -list-devices to see available)", *captureIdx, *playbackIdx)
 
 	srv := &server{
-		rig:    rig,
-		hub:    newHub(),
-		funcs:  defaultFuncs(),
-		levels: defaultLevels(),
+		rig:         rig,
+		hub:         newHub(),
+		funcs:       defaultFuncs(),
+		levels:      defaultLevels(),
+		captureIdx:  *captureIdx,
+		playbackIdx: *playbackIdx,
+		iceServers:  iceServers,
 	}
 
 	// Fast polling: freq, PTT, S-meter, TX meters
@@ -497,9 +681,29 @@ func main() {
 		}
 	}()
 
-	// HTTP routes
+	// HTTP routes — rig control
 	http.HandleFunc("/rig", srv.handleWS)
+
+	// HTTP routes — audio passthrough
+	http.HandleFunc("/audio/config", srv.handleAudioConfig)
+	http.HandleFunc("/audio/offer", srv.handleAudioOffer)
+	http.HandleFunc("/audio/disconnect", srv.handleAudioDisconnect)
+	http.HandleFunc("/audio/ws", srv.handleAudioWS)
+
+	// Static files
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))
+
+	// Graceful shutdown
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		log.Println("Shutting down...")
+		srv.audioMu.Lock()
+		srv.stopAllAudioSessions()
+		srv.audioMu.Unlock()
+		os.Exit(0)
+	}()
 
 	log.Printf("Listening on %s (quick %dms, slow %dms, static from %s)", *listen, *quickMs, *slowMs, *staticDir)
 	log.Fatal(http.ListenAndServe(*listen, nil))
