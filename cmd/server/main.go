@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -193,9 +194,13 @@ type server struct {
 	hub    *hub
 	funcs  []FuncEntry
 	levels []LevelEntry
-	mu     sync.Mutex // serialises rig access
 
-	pttOn bool // cached PTT state, used to decide which meters to poll
+	// pttOn is accessed atomically — no mutex needed.
+	// Hamlib has its own internal mutex that serialises serial port I/O,
+	// so we do NOT wrap rig calls in our own lock. This lets user commands
+	// slip in between individual poll reads instead of waiting for the
+	// entire poll cycle to finish.
+	pttOn atomic.Bool
 
 	// Audio session management
 	captureIdx  int
@@ -209,10 +214,10 @@ type server struct {
 
 // pollQuick reads fast-changing state (freq, PTT, S-meter, TX meters)
 // and broadcasts to all clients. Called at the fast interval (~1s).
+//
+// No application-level mutex — Hamlib's internal lock serialises each
+// individual CAT command, so user commands can slip in between reads.
 func (s *server) pollQuick() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
@@ -226,7 +231,8 @@ func (s *server) pollQuick() {
 
 	// PTT
 	if ptt, err := s.rig.GetPTT(vfo); err == nil {
-		s.pttOn = ptt != hamlib.PTTOff
+		tx := ptt != hamlib.PTTOff
+		s.pttOn.Store(tx)
 		items = append(items, map[string]interface{}{
 			"param": "ptt",
 			"value": ptt,
@@ -243,7 +249,7 @@ func (s *server) pollQuick() {
 	}
 
 	// TX meters: only poll when transmitting to reduce serial traffic
-	if s.pttOn {
+	if s.pttOn.Load() {
 		if val, err := s.rig.GetLevelFloat(vfo, hamlib.LevelSWR); err == nil {
 			items = append(items, map[string]interface{}{
 				"param": "level",
@@ -282,9 +288,6 @@ func (s *server) pollQuick() {
 // pollFull reads all rig state (mode, VFO, functions, controllable levels)
 // and broadcasts to all clients. Called at the slow interval (~5s).
 func (s *server) pollFull() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
@@ -314,7 +317,7 @@ func (s *server) pollFull() {
 
 	// PTT
 	if ptt, err := s.rig.GetPTT(vfo); err == nil {
-		s.pttOn = ptt != hamlib.PTTOff
+		s.pttOn.Store(ptt != hamlib.PTTOff)
 		items = append(items, map[string]interface{}{
 			"param": "ptt",
 			"value": ptt,
@@ -366,10 +369,8 @@ func (s *server) pollFull() {
 }
 
 // handleCommand processes a single command from a client.
+// No application-level lock — Hamlib serialises CAT I/O internally.
 func (s *server) handleCommand(msg inMsg) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	vfo := uint32(hamlib.VFOCurrent)
 
 	switch msg.Type {
@@ -595,7 +596,7 @@ func main() {
 	quickMs := flag.Int("quick-poll", 1000, "Fast polling interval in ms (freq, PTT, S-meter)")
 	slowMs := flag.Int("slow-poll", 5000, "Slow polling interval in ms (mode, VFO, funcs, levels)")
 	debug := flag.Int("debug", hamlib.DebugNone, "Hamlib debug level (0-5)")
-	staticDir := flag.String("static", "./web", "Path to static web files")
+	staticDir := flag.String("static", "../client", "Path to static web files (default: ../client relative to binary)")
 
 	// Audio flags
 	listDevices := flag.Bool("list-devices", false, "List available audio devices and exit")
