@@ -27,6 +27,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"go-rig-control/pkg/audio"
+	"go-rig-control/pkg/eqstore"
 	"go-rig-control/pkg/hamlib"
 )
 
@@ -596,7 +597,7 @@ func main() {
 	quickMs := flag.Int("quick-poll", 1000, "Fast polling interval in ms (freq, PTT, S-meter)")
 	slowMs := flag.Int("slow-poll", 5000, "Slow polling interval in ms (mode, VFO, funcs, levels)")
 	debug := flag.Int("debug", hamlib.DebugNone, "Hamlib debug level (0-5)")
-	staticDir := flag.String("static", "../client", "Path to static web files (default: ../client relative to binary)")
+	staticDir := flag.String("static", "../client/dist/neko-control/browser", "Path to static web files")
 
 	// Audio flags
 	listDevices := flag.Bool("list-devices", false, "List available audio devices and exit")
@@ -606,6 +607,9 @@ func main() {
 	turnURL := flag.String("turn-url", "", "TURN server URL (e.g. turn:example.com:3478)")
 	turnUser := flag.String("turn-user", "", "TURN server username")
 	turnPass := flag.String("turn-pass", "", "TURN server password")
+
+	// EQ store
+	eqDB := flag.String("eq-db", "weq.db", "Path to mic EQ SQLite database")
 
 	flag.Parse()
 
@@ -690,6 +694,15 @@ func main() {
 	http.HandleFunc("/audio/offer", srv.handleAudioOffer)
 	http.HandleFunc("/audio/disconnect", srv.handleAudioDisconnect)
 	http.HandleFunc("/audio/ws", srv.handleAudioWS)
+
+	// HTTP routes — mic EQ profiles
+	eqStore, err := eqstore.Open(*eqDB)
+	if err != nil {
+		log.Fatalf("Failed to open EQ database: %v", err)
+	}
+	defer eqStore.Close()
+	eqStore.RegisterRoutes(http.DefaultServeMux)
+	log.Printf("EQ profile database: %s", *eqDB)
 
 	// Static files
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))
