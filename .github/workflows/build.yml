@@ -1,0 +1,150 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  HAMLIB_VERSION: "4.7.1"
+  GO_VERSION: "1.25.0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            artifact: neko-control-linux-amd64
+          - os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            artifact: neko-control-linux-arm64
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            artifact: neko-control-darwin-arm64
+          - os: macos-13
+            goos: darwin
+            goarch: amd64
+            artifact: neko-control-darwin-amd64
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            artifact: neko-control-windows-amd64
+
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.goos }}/${{ matrix.goarch }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      # ── Linux: build hamlib from source + install ALSA headers ──
+      - name: Install dependencies (Linux)
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libasound2-dev libudev-dev
+          curl -L https://github.com/Hamlib/Hamlib/releases/download/${{ env.HAMLIB_VERSION }}/hamlib-${{ env.HAMLIB_VERSION }}.tar.gz | tar xz
+          cd hamlib-${{ env.HAMLIB_VERSION }}
+          ./configure --prefix=/usr/local --disable-shared --enable-static --without-readline
+          make -j$(nproc)
+          sudo make install
+          sudo ldconfig
+
+      # ── macOS: build hamlib from source ──
+      - name: Install dependencies (macOS)
+        if: matrix.goos == 'darwin'
+        run: |
+          brew install automake libtool
+          curl -L https://github.com/Hamlib/Hamlib/releases/download/${{ env.HAMLIB_VERSION }}/hamlib-${{ env.HAMLIB_VERSION }}.tar.gz | tar xz
+          cd hamlib-${{ env.HAMLIB_VERSION }}
+          ./configure --prefix=/usr/local --disable-shared --enable-static --without-readline
+          make -j$(sysctl -n hw.ncpu)
+          sudo make install
+
+      # ── Windows: build hamlib via MSYS2 ──
+      - name: Setup MSYS2 (Windows)
+        if: matrix.goos == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkg-config
+            make
+            autoconf
+            automake
+            libtool
+
+      - name: Install dependencies (Windows)
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          curl -L https://github.com/Hamlib/Hamlib/releases/download/${{ env.HAMLIB_VERSION }}/hamlib-${{ env.HAMLIB_VERSION }}.tar.gz | tar xz
+          cd hamlib-${{ env.HAMLIB_VERSION }}
+          ./configure --prefix=/ucrt64 --disable-shared --enable-static --without-readline
+          make -j$(nproc)
+          make install
+
+      # ── Build server binary ──
+      - name: Build (Unix)
+        if: matrix.goos != 'windows'
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -ldflags="-s -w" -o ${{ matrix.artifact }} ./cmd/server/
+
+      - name: Build (Windows)
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        env:
+          CGO_ENABLED: "1"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          export PATH="/ucrt64/bin:$PATH"
+          export PKG_CONFIG_PATH="/ucrt64/lib/pkgconfig"
+          export CGO_CFLAGS="-I/ucrt64/include"
+          export CGO_LDFLAGS="-L/ucrt64/lib -lhamlib -static"
+          go build -ldflags="-s -w" -o ${{ matrix.artifact }}.exe ./cmd/server/
+
+      # ── Upload artifact ──
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}${{ matrix.goos == 'windows' && '.exe' || '' }}
+
+  # ── Create GitHub release on tag push ──
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/**/*
+          generate_release_notes: true
