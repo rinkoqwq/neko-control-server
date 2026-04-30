@@ -404,7 +404,7 @@ func (s *server) handleCommand(msg inMsg) error {
 		}
 		pb := msg.Passband
 		if pb < 0 {
-			pb = hamlib.PassbandNormal
+			pb = hamlib.PassbandNoChange 
 		}
 		return s.rig.SetMode(vfo, mode, pb)
 

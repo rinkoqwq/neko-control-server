@@ -106,6 +106,8 @@ const (
 
 // PassbandNormal requests the default passband for a mode.
 const PassbandNormal = C.RIG_PASSBAND_NORMAL
+// PassbandNoChange tells hamlib to leave the passband unchanged.
+const PassbandNoChange = C.RIG_PASSBAND_NOCHANGE
 
 // ---------------------------------------------------------------------------
 // PTT state
