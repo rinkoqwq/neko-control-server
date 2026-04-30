@@ -195,6 +195,7 @@ type iceServerJSON struct {
 type server struct {
 	rig    *hamlib.Rig
 	rigMu  sync.RWMutex
+	pollMu sync.Mutex // prevents pollQuick and pollFull from overlapping
 	hub    *hub
 	funcs  []FuncEntry
 	levels []LevelEntry
@@ -219,10 +220,15 @@ type server struct {
 
 // pollQuick reads fast-changing state (freq, PTT, S-meter, TX meters)
 // and broadcasts to all clients. Called at the fast interval (~1s).
-//
-// No application-level mutex — Hamlib's internal lock serialises each
-// individual CAT command, so user commands can slip in between reads.
+// Uses TryLock on pollMu to skip if another poll is in progress,
+// preventing command pileup on the serial port. User commands bypass
+// pollMu entirely and interleave via Hamlib's internal lock.
 func (s *server) pollQuick() {
+	if !s.pollMu.TryLock() {
+		return
+	}
+	defer s.pollMu.Unlock()
+
 	s.rigMu.RLock()
 	defer s.rigMu.RUnlock()
 	if s.rig == nil {
@@ -298,6 +304,11 @@ func (s *server) pollQuick() {
 // pollFull reads all rig state (mode, VFO, functions, controllable levels)
 // and broadcasts to all clients. Called at the slow interval (~5s).
 func (s *server) pollFull() {
+	if !s.pollMu.TryLock() {
+		return
+	}
+	defer s.pollMu.Unlock()
+
 	s.rigMu.RLock()
 	defer s.rigMu.RUnlock()
 	if s.rig == nil {
