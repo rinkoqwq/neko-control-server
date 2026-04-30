@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eqstore"
 	"go-rig-control/pkg/hamlib"
+	"go-rig-control/pkg/settingstore"
 )
 
 // ---------------------------------------------------------------------------
@@ -192,6 +194,7 @@ type iceServerJSON struct {
 
 type server struct {
 	rig    *hamlib.Rig
+	rigMu  sync.RWMutex
 	hub    *hub
 	funcs  []FuncEntry
 	levels []LevelEntry
@@ -206,6 +209,7 @@ type server struct {
 	// Audio session management
 	captureIdx  int
 	playbackIdx int
+	sampleRate  uint32
 	iceServers  []webrtc.ICEServer
 
 	audioMu        sync.Mutex
@@ -219,6 +223,11 @@ type server struct {
 // No application-level mutex — Hamlib's internal lock serialises each
 // individual CAT command, so user commands can slip in between reads.
 func (s *server) pollQuick() {
+	s.rigMu.RLock()
+	defer s.rigMu.RUnlock()
+	if s.rig == nil {
+		return
+	}
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
@@ -289,6 +298,11 @@ func (s *server) pollQuick() {
 // pollFull reads all rig state (mode, VFO, functions, controllable levels)
 // and broadcasts to all clients. Called at the slow interval (~5s).
 func (s *server) pollFull() {
+	s.rigMu.RLock()
+	defer s.rigMu.RUnlock()
+	if s.rig == nil {
+		return
+	}
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
@@ -372,6 +386,11 @@ func (s *server) pollFull() {
 // handleCommand processes a single command from a client.
 // No application-level lock — Hamlib serialises CAT I/O internally.
 func (s *server) handleCommand(msg inMsg) error {
+	s.rigMu.RLock()
+	defer s.rigMu.RUnlock()
+	if s.rig == nil {
+		return fmt.Errorf("rig not connected")
+	}
 	vfo := uint32(hamlib.VFOCurrent)
 
 	switch msg.Type {
@@ -513,7 +532,7 @@ func (s *server) handleAudioOffer(w http.ResponseWriter, r *http.Request) {
 	s.audioMu.Lock()
 	s.stopAllAudioSessions()
 
-	session, err := audio.NewWebRTCSession(s.captureIdx, s.playbackIdx, s.iceServers)
+	session, err := audio.NewWebRTCSession(s.captureIdx, s.playbackIdx, s.sampleRate, s.iceServers)
 	if err != nil {
 		s.audioMu.Unlock()
 		http.Error(w, fmt.Sprintf("Failed to create session: %v", err), http.StatusInternalServerError)
@@ -561,7 +580,7 @@ func (s *server) handleAudioWS(w http.ResponseWriter, r *http.Request) {
 	s.audioMu.Lock()
 	s.stopAllAudioSessions()
 
-	wsSession, err := audio.NewWSSession(conn, s.captureIdx, s.playbackIdx)
+	wsSession, err := audio.NewWSSession(conn, s.captureIdx, s.playbackIdx, s.sampleRate)
 	if err != nil {
 		s.audioMu.Unlock()
 		log.Printf("[WS-Audio] Failed to create session: %v", err)
@@ -583,6 +602,75 @@ func (s *server) handleAudioWS(w http.ResponseWriter, r *http.Request) {
 	s.audioMu.Unlock()
 
 	log.Println("[WS-Audio] Client disconnected")
+}
+
+// reconnectRig closes the current rig and opens a new one with the given model/port.
+func (s *server) reconnectRig(model uint32, port string) error {
+	s.rigMu.Lock()
+	defer s.rigMu.Unlock()
+
+	if s.rig != nil {
+		s.rig.Close()
+		s.rig = nil
+	}
+
+	var rig *hamlib.Rig
+	var err error
+	if port != "" {
+		rig, err = hamlib.OpenWithPort(model, port)
+	} else {
+		rig, err = hamlib.Open(model)
+	}
+	if err != nil {
+		log.Printf("[Settings] Failed to open rig model=%d port=%q: %v", model, port, err)
+		return err
+	}
+
+	s.rig = rig
+	log.Printf("[Settings] Rig reconnected: model=%d port=%q info=%q", model, port, rig.GetInfo())
+	return nil
+}
+
+func (s *server) handleDevicesRigs(w http.ResponseWriter, r *http.Request) {
+	rigs := hamlib.ListRigs()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(rigs)
+}
+
+func (s *server) handleDevicesAudio(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "true"
+	capture, playback, err := audio.ListDevicesJSON(refresh)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if capture == nil {
+		capture = []audio.AudioDeviceInfo{}
+	}
+	if playback == nil {
+		playback = []audio.AudioDeviceInfo{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"capture":  capture,
+		"playback": playback,
+	})
+}
+
+func (s *server) handleDevicesSerial(w http.ResponseWriter, r *http.Request) {
+	patterns := []string{"/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyS*", "/dev/ttyAMA*"}
+	var ports []string
+	for _, p := range patterns {
+		matches, _ := filepath.Glob(p)
+		ports = append(ports, matches...)
+	}
+	if ports == nil {
+		ports = []string{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(ports)
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +697,7 @@ func main() {
 	turnPass := flag.String("turn-pass", "", "TURN server password")
 
 	// EQ store
-	eqDB := flag.String("eq-db", "weq.db", "Path to mic EQ SQLite database")
+	eqDB := flag.String("eq-db", "weq.db", "Path to SQLite database (EQ profiles + app settings)")
 
 	flag.Parse()
 
@@ -622,6 +710,34 @@ func main() {
 	}
 
 	hamlib.SetDebugLevel(*debug)
+
+	// Open settings store (same DB file as EQ)
+	settingsStore, err := settingstore.Open(*eqDB)
+	if err != nil {
+		log.Fatalf("Failed to open settings database: %v", err)
+	}
+	defer settingsStore.Close()
+
+	// Load saved settings; CLI flags are fallbacks
+	effectiveModel := *model
+	effectivePort := *port
+	effectiveCaptureIdx := *captureIdx
+	effectivePlaybackIdx := *playbackIdx
+	effectiveSampleRate := uint32(48000)
+
+	if saved, err := settingsStore.Get(); err == nil && saved != nil {
+		log.Printf("[Settings] Loaded saved settings: model=%d port=%q capture=%d playback=%d sampleRate=%d",
+			saved.RigModel, saved.SerialPort, saved.CaptureDevice, saved.PlaybackDevice, saved.SampleRate)
+		effectiveModel = uint(saved.RigModel)
+		effectivePort = saved.SerialPort
+		effectiveCaptureIdx = saved.CaptureDevice
+		effectivePlaybackIdx = saved.PlaybackDevice
+		if saved.SampleRate > 0 {
+			effectiveSampleRate = uint32(saved.SampleRate)
+		}
+	} else {
+		log.Println("[Settings] No saved settings found, using CLI defaults")
+	}
 
 	// Build ICE servers
 	var iceServers []webrtc.ICEServer
@@ -642,29 +758,29 @@ func main() {
 		log.Printf("ICE server: %v", s.URLs)
 	}
 
-	// Open rig
+	// Open rig (non-fatal: server starts even if the rig is unavailable)
 	var rig *hamlib.Rig
-	var err error
-	if *port != "" {
-		rig, err = hamlib.OpenWithPort(uint32(*model), *port)
+	if effectivePort != "" {
+		rig, err = hamlib.OpenWithPort(uint32(effectiveModel), effectivePort)
 	} else {
-		rig, err = hamlib.Open(uint32(*model))
+		rig, err = hamlib.Open(uint32(effectiveModel))
 	}
 	if err != nil {
-		log.Fatalf("Failed to open rig: %v", err)
+		log.Printf("WARNING: Failed to open rig: %v — starting without rig (use Settings to reconnect)", err)
+	} else {
+		defer rig.Close()
+		log.Printf("Rig opened: model=%d port=%q info=%q", effectiveModel, effectivePort, rig.GetInfo())
 	}
-	defer rig.Close()
-
-	log.Printf("Rig opened: model=%d info=%q", *model, rig.GetInfo())
-	log.Printf("Audio config: capture=%d, playback=%d (use -list-devices to see available)", *captureIdx, *playbackIdx)
+	log.Printf("Audio config: capture=%d, playback=%d, sampleRate=%d (use -list-devices to see available)", effectiveCaptureIdx, effectivePlaybackIdx, effectiveSampleRate)
 
 	srv := &server{
 		rig:         rig,
 		hub:         newHub(),
 		funcs:       defaultFuncs(),
 		levels:      defaultLevels(),
-		captureIdx:  *captureIdx,
-		playbackIdx: *playbackIdx,
+		captureIdx:  effectiveCaptureIdx,
+		playbackIdx: effectivePlaybackIdx,
+		sampleRate:  effectiveSampleRate,
 		iceServers:  iceServers,
 	}
 
@@ -702,7 +818,30 @@ func main() {
 	}
 	defer eqStore.Close()
 	eqStore.RegisterRoutes(http.DefaultServeMux)
-	log.Printf("EQ profile database: %s", *eqDB)
+
+	// HTTP routes — device enumeration
+	http.HandleFunc("/api/devices/rigs", srv.handleDevicesRigs)
+	http.HandleFunc("/api/devices/audio", srv.handleDevicesAudio)
+	http.HandleFunc("/api/devices/serial", srv.handleDevicesSerial)
+
+	// HTTP routes — app settings
+	settingsStore.RegisterRoutes(http.DefaultServeMux, func(st settingstore.Settings) {
+		srv.audioMu.Lock()
+		srv.stopAllAudioSessions()
+		srv.audioMu.Unlock()
+
+		srv.captureIdx = st.CaptureDevice
+		srv.playbackIdx = st.PlaybackDevice
+		if st.SampleRate > 0 {
+			srv.sampleRate = uint32(st.SampleRate)
+		}
+
+		if err := srv.reconnectRig(uint32(st.RigModel), st.SerialPort); err != nil {
+			log.Printf("[Settings] Rig reconnect failed: %v", err)
+		}
+	})
+
+	log.Printf("Database: %s", *eqDB)
 
 	// Static files
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))

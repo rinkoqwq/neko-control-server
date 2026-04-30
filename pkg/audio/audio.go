@@ -14,12 +14,17 @@ import (
 )
 
 const (
-	SampleRate    = 48000
 	Channels      = 1
-	FrameDuration = 20                                   // ms
-	FrameSize     = SampleRate * FrameDuration / 1000    // 960 samples per frame
-	BytesPerFrame = FrameSize * Channels * 2             // 2 bytes per s16 sample
+	FrameDuration = 20 // ms
 )
+
+func frameSize(sampleRate uint32) int {
+	return int(sampleRate) * FrameDuration / 1000
+}
+
+func bytesPerFrame(sampleRate uint32) int {
+	return frameSize(sampleRate) * Channels * 2
+}
 
 // ListDevices enumerates and prints all available audio devices.
 func ListDevices() error {
@@ -60,6 +65,64 @@ func ListDevices() error {
 	return nil
 }
 
+// AudioDeviceInfo describes an audio device for JSON serialization.
+type AudioDeviceInfo struct {
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	IsDefault bool   `json:"is_default"`
+}
+
+var (
+	cachedCapture  []AudioDeviceInfo
+	cachedPlayback []AudioDeviceInfo
+	deviceCacheMu  sync.Mutex
+)
+
+// ListDevicesJSON returns capture and playback device lists as structs.
+// Results are cached after the first call. Pass refresh=true to re-enumerate.
+func ListDevicesJSON(refresh bool) (capture, playback []AudioDeviceInfo, err error) {
+	deviceCacheMu.Lock()
+	defer deviceCacheMu.Unlock()
+
+	if !refresh && cachedCapture != nil {
+		return cachedCapture, cachedPlayback, nil
+	}
+
+	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to init context: %w", err)
+	}
+
+	captureDevs, err := ctx.Devices(malgo.Capture)
+	if err != nil {
+		ctx.Uninit()
+		ctx.Free()
+		return nil, nil, fmt.Errorf("failed to enumerate capture devices: %w", err)
+	}
+	capture = make([]AudioDeviceInfo, len(captureDevs))
+	for i, d := range captureDevs {
+		capture[i] = AudioDeviceInfo{Index: i, Name: d.Name(), IsDefault: d.IsDefault != 0}
+	}
+
+	playbackDevs, err := ctx.Devices(malgo.Playback)
+	if err != nil {
+		ctx.Uninit()
+		ctx.Free()
+		return nil, nil, fmt.Errorf("failed to enumerate playback devices: %w", err)
+	}
+	playback = make([]AudioDeviceInfo, len(playbackDevs))
+	for i, d := range playbackDevs {
+		playback[i] = AudioDeviceInfo{Index: i, Name: d.Name(), IsDefault: d.IsDefault != 0}
+	}
+
+	ctx.Uninit()
+	ctx.Free()
+
+	cachedCapture = capture
+	cachedPlayback = playback
+	return capture, playback, nil
+}
+
 // resolveDeviceID looks up a device ID by index for the given device type.
 func resolveDeviceID(ctx *malgo.AllocatedContext, kind malgo.DeviceType, index int) (*malgo.DeviceID, string, error) {
 	devices, err := ctx.Devices(kind)
@@ -78,6 +141,10 @@ type AudioCapture struct {
 	ctx    *malgo.AllocatedContext
 	device *malgo.Device
 
+	sampleRate    uint32
+	frameSz       int
+	bytesPerFrame int
+
 	mu      sync.Mutex
 	buf     []byte // accumulation buffer
 	frameCh chan []int16
@@ -85,21 +152,24 @@ type AudioCapture struct {
 
 // NewAudioCapture creates a new microphone capture instance.
 // deviceIndex < 0 means use default device.
-func NewAudioCapture(deviceIndex int) (*AudioCapture, error) {
+func NewAudioCapture(deviceIndex int, sampleRate uint32) (*AudioCapture, error) {
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	ac := &AudioCapture{
-		ctx:     ctx,
-		frameCh: make(chan []int16, 10),
+		ctx:           ctx,
+		sampleRate:    sampleRate,
+		frameSz:       frameSize(sampleRate),
+		bytesPerFrame: bytesPerFrame(sampleRate),
+		frameCh:       make(chan []int16, 10),
 	}
 
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
 	deviceConfig.Capture.Format = malgo.FormatS16
 	deviceConfig.Capture.Channels = Channels
-	deviceConfig.SampleRate = SampleRate
+	deviceConfig.SampleRate = sampleRate
 	deviceConfig.PeriodSizeInMilliseconds = FrameDuration
 	deviceConfig.Alsa.NoMMap = 1
 
@@ -142,12 +212,12 @@ func (ac *AudioCapture) onCaptureData(_, pInputSamples []byte, framecount uint32
 	sampleBytes := framecount * Channels * 2
 	ac.buf = append(ac.buf, pInputSamples[:sampleBytes]...)
 
-	for len(ac.buf) >= BytesPerFrame {
-		pcm := make([]int16, FrameSize*Channels)
+	for len(ac.buf) >= ac.bytesPerFrame {
+		pcm := make([]int16, ac.frameSz*Channels)
 		for i := 0; i < len(pcm); i++ {
 			pcm[i] = int16(binary.LittleEndian.Uint16(ac.buf[i*2 : i*2+2]))
 		}
-		ac.buf = ac.buf[BytesPerFrame:]
+		ac.buf = ac.buf[ac.bytesPerFrame:]
 
 		select {
 		case ac.frameCh <- pcm:
@@ -185,26 +255,29 @@ type AudioPlayer struct {
 	ctx    *malgo.AllocatedContext
 	device *malgo.Device
 
+	sampleRate uint32
+
 	mu  sync.Mutex
 	buf []byte
 }
 
 // NewAudioPlayer creates a new speaker playback instance.
 // deviceIndex < 0 means use default device.
-func NewAudioPlayer(deviceIndex int) (*AudioPlayer, error) {
+func NewAudioPlayer(deviceIndex int, sampleRate uint32) (*AudioPlayer, error) {
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	ap := &AudioPlayer{
-		ctx: ctx,
+		ctx:        ctx,
+		sampleRate: sampleRate,
 	}
 
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Playback)
 	deviceConfig.Playback.Format = malgo.FormatS16
 	deviceConfig.Playback.Channels = Channels
-	deviceConfig.SampleRate = SampleRate
+	deviceConfig.SampleRate = sampleRate
 	deviceConfig.PeriodSizeInMilliseconds = FrameDuration
 	deviceConfig.Alsa.NoMMap = 1
 
@@ -279,7 +352,7 @@ func (ap *AudioPlayer) WritePCM(pcm []int16) {
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
 
-	maxBuf := SampleRate * Channels * 2 / 2
+	maxBuf := int(ap.sampleRate) * Channels * 2 / 2
 	if len(ap.buf)+len(raw) > maxBuf {
 		excess := len(ap.buf) + len(raw) - maxBuf
 		if excess > len(ap.buf) {

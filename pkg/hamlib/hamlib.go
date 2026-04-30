@@ -16,6 +16,36 @@ static float value_get_float(value_t *v) { return v->f; }
 static void value_set_float(value_t *v, float f) { v->f = f; }
 static const char* value_get_cs(value_t *v) { return v->cs; }
 static void value_set_str(value_t *v, char *s) { v->s = s; }
+
+// rig_list_foreach callback: collect model entries into a static array.
+typedef struct {
+    int model;
+    char mfg_name[128];
+    char model_name[128];
+} rig_list_entry_t;
+
+#define MAX_RIG_ENTRIES 4096
+rig_list_entry_t rig_list_buf[MAX_RIG_ENTRIES];
+int rig_list_count = 0;
+
+static int collect_rig_cb(const struct rig_caps *caps, void *data) {
+    (void)data;
+    if (rig_list_count < MAX_RIG_ENTRIES) {
+        rig_list_buf[rig_list_count].model = caps->rig_model;
+        strncpy(rig_list_buf[rig_list_count].mfg_name, caps->mfg_name, 127);
+        rig_list_buf[rig_list_count].mfg_name[127] = 0;
+        strncpy(rig_list_buf[rig_list_count].model_name, caps->model_name, 127);
+        rig_list_buf[rig_list_count].model_name[127] = 0;
+        rig_list_count++;
+    }
+    return 1;
+}
+
+static int do_list_rigs() {
+    rig_list_count = 0;
+    rig_load_all_backends();
+    return rig_list_foreach(collect_rig_cb, NULL);
+}
 */
 import "C"
 import (
@@ -943,6 +973,33 @@ func (r *Rig) PassbandNarrow(mode uint64) int64 {
 // PassbandWide returns the wide passband width (Hz) for a given mode.
 func (r *Rig) PassbandWide(mode uint64) int64 {
 	return int64(C.rig_passband_wide(r.handle, C.rmode_t(mode)))
+}
+
+// ===========================================================================
+// Rig model enumeration
+// ===========================================================================
+
+// RigInfo describes a registered Hamlib rig model.
+type RigInfo struct {
+	Model     int    `json:"model"`
+	MfgName   string `json:"mfg_name"`
+	ModelName string `json:"model_name"`
+}
+
+// ListRigs returns all registered Hamlib rig models.
+func ListRigs() []RigInfo {
+	C.do_list_rigs()
+	count := int(C.rig_list_count)
+	out := make([]RigInfo, count)
+	for i := 0; i < count; i++ {
+		e := C.rig_list_buf[i]
+		out[i] = RigInfo{
+			Model:     int(e.model),
+			MfgName:   C.GoString(&e.mfg_name[0]),
+			ModelName: C.GoString(&e.model_name[0]),
+		}
+	}
+	return out
 }
 
 // ===========================================================================

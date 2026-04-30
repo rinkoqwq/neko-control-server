@@ -19,18 +19,19 @@ var WSUpgrader = websocket.Upgrader{
 
 // WSSession represents a WebSocket-based audio session with Opus encoding.
 type WSSession struct {
-	conn     *websocket.Conn
-	capture  *AudioCapture
-	player   *AudioPlayer
-	encoder  *opus.Encoder
-	decoder  *opus.Decoder
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	conn       *websocket.Conn
+	capture    *AudioCapture
+	player     *AudioPlayer
+	encoder    *opus.Encoder
+	decoder    *opus.Decoder
+	sampleRate uint32
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewWSSession creates a new WebSocket audio session.
-func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int) (*WSSession, error) {
-	enc, err := opus.NewEncoder(SampleRate, Channels, opus.AppVoIP)
+func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int, sampleRate uint32) (*WSSession, error) {
+	enc, err := opus.NewEncoder(int(sampleRate), Channels, opus.AppVoIP)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus encoder: %w", err)
 	}
@@ -38,29 +39,30 @@ func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int) (*WSSession
 	enc.SetInBandFEC(true)
 	enc.SetPacketLossPerc(10)
 
-	dec, err := opus.NewDecoder(SampleRate, Channels)
+	dec, err := opus.NewDecoder(int(sampleRate), Channels)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus decoder: %w", err)
 	}
 
-	capture, err := NewAudioCapture(captureIdx)
+	capture, err := NewAudioCapture(captureIdx, sampleRate)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create audio capture: %w", err)
 	}
 
-	player, err := NewAudioPlayer(playbackIdx)
+	player, err := NewAudioPlayer(playbackIdx, sampleRate)
 	if err != nil {
 		capture.Close()
 		return nil, fmt.Errorf("failed to create audio player: %w", err)
 	}
 
 	return &WSSession{
-		conn:    conn,
-		capture: capture,
-		player:  player,
-		encoder: enc,
-		decoder: dec,
-		stopCh:  make(chan struct{}),
+		conn:       conn,
+		capture:    capture,
+		player:     player,
+		encoder:    enc,
+		decoder:    dec,
+		sampleRate: sampleRate,
+		stopCh:     make(chan struct{}),
 	}, nil
 }
 
@@ -117,7 +119,7 @@ func (ws *WSSession) sendLoop() {
 // recvLoop reads Opus frames from WebSocket, decodes to PCM, plays on speaker.
 func (ws *WSSession) recvLoop() {
 	log.Println("[WS-Audio] Recv loop started")
-	pcmBuf := make([]int16, FrameSize*Channels*3) // generous decode buffer
+	pcmBuf := make([]int16, frameSize(ws.sampleRate)*Channels*3)
 
 	for {
 		select {

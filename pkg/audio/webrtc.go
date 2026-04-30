@@ -13,20 +13,21 @@ import (
 
 // WebRTCSession represents a single WebRTC session with bidirectional audio.
 type WebRTCSession struct {
-	pc       *webrtc.PeerConnection
-	capture  *AudioCapture
-	player   *AudioPlayer
-	encoder  *opus.Encoder
-	decoder  *opus.Decoder
-	track    *webrtc.TrackLocalStaticSample
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	pc         *webrtc.PeerConnection
+	capture    *AudioCapture
+	player     *AudioPlayer
+	encoder    *opus.Encoder
+	decoder    *opus.Decoder
+	track      *webrtc.TrackLocalStaticSample
+	sampleRate uint32
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewWebRTCSession creates a new WebRTC audio session.
 // captureIdx/playbackIdx < 0 means use default device.
-func NewWebRTCSession(captureIdx, playbackIdx int, iceServers []webrtc.ICEServer) (*WebRTCSession, error) {
-	enc, err := opus.NewEncoder(SampleRate, Channels, opus.AppVoIP)
+func NewWebRTCSession(captureIdx, playbackIdx int, sampleRate uint32, iceServers []webrtc.ICEServer) (*WebRTCSession, error) {
+	enc, err := opus.NewEncoder(int(sampleRate), Channels, opus.AppVoIP)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus encoder: %w", err)
 	}
@@ -34,17 +35,17 @@ func NewWebRTCSession(captureIdx, playbackIdx int, iceServers []webrtc.ICEServer
 	enc.SetInBandFEC(true)
 	enc.SetPacketLossPerc(10)
 
-	dec, err := opus.NewDecoder(SampleRate, Channels)
+	dec, err := opus.NewDecoder(int(sampleRate), Channels)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus decoder: %w", err)
 	}
 
-	capture, err := NewAudioCapture(captureIdx)
+	capture, err := NewAudioCapture(captureIdx, sampleRate)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create audio capture: %w", err)
 	}
 
-	player, err := NewAudioPlayer(playbackIdx)
+	player, err := NewAudioPlayer(playbackIdx, sampleRate)
 	if err != nil {
 		capture.Close()
 		return nil, fmt.Errorf("failed to create audio player: %w", err)
@@ -96,13 +97,14 @@ func NewWebRTCSession(captureIdx, playbackIdx int, iceServers []webrtc.ICEServer
 	}()
 
 	s := &WebRTCSession{
-		pc:      pc,
-		capture: capture,
-		player:  player,
-		encoder: enc,
-		decoder: dec,
-		track:   track,
-		stopCh:  make(chan struct{}),
+		pc:         pc,
+		capture:    capture,
+		player:     player,
+		encoder:    enc,
+		decoder:    dec,
+		track:      track,
+		sampleRate: sampleRate,
+		stopCh:     make(chan struct{}),
 	}
 
 	pc.OnTrack(func(remoteTrack *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
@@ -201,7 +203,7 @@ func (s *WebRTCSession) captureLoop() {
 // handleRemoteTrack reads Opus RTP packets from the browser, decodes, and plays on speaker.
 func (s *WebRTCSession) handleRemoteTrack(track *webrtc.TrackRemote) {
 	log.Println("[WebRTC] Remote track handler started")
-	pcmBuf := make([]int16, FrameSize*Channels)
+	pcmBuf := make([]int16, frameSize(s.sampleRate)*Channels)
 
 	for {
 		select {
