@@ -1103,3 +1103,79 @@ func ParseRptrShift(name string) int {
 	defer C.free(unsafe.Pointer(cName))
 	return int(C.rig_parse_rptr_shift(cName))
 }
+
+// ===========================================================================
+// Rig capabilities
+// ===========================================================================
+
+// FuncCap describes a rig function capability.
+type FuncCap struct {
+	Name   string `json:"name"`
+	Bit    uint64 `json:"-"`
+	CanGet bool   `json:"canGet"`
+	CanSet bool   `json:"canSet"`
+}
+
+// LevelCap describes a rig level capability.
+type LevelCap struct {
+	Name     string `json:"name"`
+	Bit      uint64 `json:"-"`
+	CanGet   bool   `json:"canGet"`
+	CanSet   bool   `json:"canSet"`
+	IsFloat  bool   `json:"isFloat"`
+	ReadOnly bool   `json:"readOnly"`
+}
+
+// GetFuncCaps returns all function capabilities supported by the rig.
+func (r *Rig) GetFuncCaps() []FuncCap {
+	getFunc := uint64(r.handle.caps.has_get_func)
+	setFunc := uint64(r.handle.caps.has_set_func)
+	combined := getFunc | setFunc
+
+	var result []FuncCap
+	for i := 0; i < 64; i++ {
+		bit := uint64(1) << uint(i)
+		if combined&bit == 0 {
+			continue
+		}
+		name := FuncName(bit)
+		if name == "" {
+			continue
+		}
+		result = append(result, FuncCap{
+			Name:   name,
+			Bit:    bit,
+			CanGet: getFunc&bit != 0,
+			CanSet: setFunc&bit != 0,
+		})
+	}
+	return result
+}
+
+// GetLevelCaps returns all level capabilities supported by the rig.
+func (r *Rig) GetLevelCaps() []LevelCap {
+	getLevel := uint64(r.handle.caps.has_get_level)
+	setLevel := uint64(r.handle.caps.has_set_level)
+	combined := getLevel | setLevel
+
+	var result []LevelCap
+	for i := 0; i < 64; i++ {
+		bit := uint64(1) << uint(i)
+		if combined&bit == 0 {
+			continue
+		}
+		name := LevelName(bit)
+		if name == "" {
+			continue
+		}
+		result = append(result, LevelCap{
+			Name:     name,
+			Bit:      bit,
+			CanGet:   getLevel&bit != 0,
+			CanSet:   setLevel&bit != 0,
+			IsFloat:  LevelIsFloat(bit),
+			ReadOnly: bit&LevelReadonlyList != 0,
+		})
+	}
+	return result
+}

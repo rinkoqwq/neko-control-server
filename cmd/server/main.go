@@ -5,8 +5,8 @@
 //
 // Usage:
 //
-//	go run ./cmd/server -model 1
-//	go run ./cmd/server -model 3085 -port /dev/ttyUSB0 -listen :8080
+//	go run ./cmd/server
+//	go run ./cmd/server -listen :8080
 package main
 
 import (
@@ -30,82 +30,167 @@ import (
 	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eqstore"
 	"go-rig-control/pkg/hamlib"
-	"go-rig-control/pkg/settingstore"
+	"go-rig-control/pkg/rigprofile"
 )
 
 // ---------------------------------------------------------------------------
 // Configuration: which functions & levels to poll / expose to the frontend.
-// TODO: make this user-configurable at runtime (API / config file).
 // ---------------------------------------------------------------------------
 
 // FuncEntry describes a rig function to monitor.
 type FuncEntry struct {
 	Name    string `json:"name"`
 	Setting uint64 `json:"-"`
+	CanSet  bool   `json:"canSet"`
 }
 
 // LevelEntry describes a rig level to monitor.
 type LevelEntry struct {
-	Name    string `json:"name"`
-	Setting uint64 `json:"-"`
-	IsFloat bool   `json:"isFloat"`
-	// IsMeter marks read-only meter levels (STRENGTH, SWR, ALC, etc.)
-	IsMeter bool `json:"isMeter"`
+	Name     string `json:"name"`
+	Setting  uint64 `json:"-"`
+	IsFloat  bool   `json:"isFloat"`
+	ReadOnly bool   `json:"readOnly"`
+	CanSet   bool   `json:"canSet"`
 }
 
-// defaultFuncs is the default list of functions exposed to the frontend.
-// Users will be able to customise this list later.
-func defaultFuncs() []FuncEntry {
-	return []FuncEntry{
-		{"NB", hamlib.FuncNB},
-		{"COMP", hamlib.FuncCOMP},
-		{"VOX", hamlib.FuncVOX},
-		{"TONE", hamlib.FuncTONE},
-		{"TSQL", hamlib.FuncTSQL},
-		{"SBKIN", hamlib.FuncSBKIN},
-		{"FBKIN", hamlib.FuncFBKIN},
-		{"ANF", hamlib.FuncANF},
-		{"NR", hamlib.FuncNR},
-		{"MON", hamlib.FuncMON},
-		{"LOCK", hamlib.FuncLOCK},
-		{"MUTE", hamlib.FuncMUTE},
-		{"RIT", hamlib.FuncRIT},
-		{"AFC", hamlib.FuncAFC},
+// capsFromRig reads the rig's capabilities bitmasks and returns the
+// supported functions and levels. Returns nil slices if rig is nil.
+func capsFromRig(rig *hamlib.Rig) ([]FuncEntry, []LevelEntry) {
+	if rig == nil {
+		return nil, nil
+	}
+
+	funcCaps := rig.GetFuncCaps()
+	var funcs []FuncEntry
+	for _, c := range funcCaps {
+		if c.CanGet {
+			funcs = append(funcs, FuncEntry{Name: c.Name, Setting: c.Bit, CanSet: c.CanSet})
+		}
+	}
+
+	levelCaps := rig.GetLevelCaps()
+	var levels []LevelEntry
+	for _, c := range levelCaps {
+		if c.CanGet {
+			levels = append(levels, LevelEntry{
+				Name: c.Name, Setting: c.Bit,
+				IsFloat: c.IsFloat, ReadOnly: c.ReadOnly, CanSet: c.CanSet,
+			})
+		}
+	}
+
+	if funcs != nil || levels != nil {
+		var fNames, lNames []string
+		for _, f := range funcs {
+			fNames = append(fNames, f.Name)
+		}
+		for _, l := range levels {
+			tag := l.Name
+			if l.ReadOnly {
+				tag += "(R)"
+			}
+			lNames = append(lNames, tag)
+		}
+		log.Printf("[Caps] Funcs: %v", fNames)
+		log.Printf("[Caps] Levels: %v", lNames)
+	}
+
+	return funcs, levels
+}
+
+// applyProfile filters allCaps by the given profile.
+// nil profile = use all caps (no filtering).
+// Caller must hold rigMu write lock or be in single-threaded init.
+func (s *server) applyProfile(p *rigprofile.Profile) {
+	if p == nil {
+		s.funcs = s.allFuncCaps
+		s.levels = s.allLevelCaps
+		s.activeProfileID = 0
+		return
+	}
+
+	s.activeProfileID = p.ID
+
+	funcSet := make(map[string]bool, len(p.Funcs))
+	for _, name := range p.Funcs {
+		funcSet[name] = true
+	}
+	s.funcs = nil
+	for _, f := range s.allFuncCaps {
+		if funcSet[f.Name] {
+			s.funcs = append(s.funcs, f)
+		}
+	}
+
+	levelSet := make(map[string]bool, len(p.Levels))
+	for _, name := range p.Levels {
+		levelSet[name] = true
+	}
+	s.levels = nil
+	for _, l := range s.allLevelCaps {
+		if levelSet[l.Name] || alwaysReadLevels[l.Name] {
+			s.levels = append(s.levels, l)
+		}
 	}
 }
 
-// defaultLevels is the default list of levels exposed to the frontend.
-func defaultLevels() []LevelEntry {
-	return []LevelEntry{
-		// Controllable float levels
-		{"AF", hamlib.LevelAF, true, false},
-		{"RF", hamlib.LevelRF, true, false},
-		{"SQL", hamlib.LevelSQL, true, false},
-		{"APF", hamlib.LevelAPF, true, false},
-		{"NR", hamlib.LevelNR, true, false},
-		{"NB", hamlib.LevelNB, true, false},
-		{"RFPOWER", hamlib.LevelRFPower, true, false},
-		{"MICGAIN", hamlib.LevelMicGain, true, false},
-		{"COMP", hamlib.LevelComp, true, false},
-		{"VOXGAIN", hamlib.LevelVoxGain, true, false},
-		{"ANTIVOX", hamlib.LevelAntiVox, true, false},
-		{"MONITOR_GAIN", hamlib.LevelMonitorGain, true, false},
-		// Controllable int levels
-		{"PREAMP", hamlib.LevelPreamp, false, false},
-		{"ATT", hamlib.LevelATT, false, false},
-		{"AGC", hamlib.LevelAGC, false, false},
-		{"CWPITCH", hamlib.LevelCWPitch, false, false},
-		{"KEYSPD", hamlib.LevelKeySpd, false, false},
-		{"NOTCHF", hamlib.LevelNotchF, false, false},
-		// Read-only meters
-		{"STRENGTH", hamlib.LevelStrength, false, true},
-		{"SWR", hamlib.LevelSWR, true, true},
-		{"ALC", hamlib.LevelALC, true, true},
-		{"RFPOWER_METER", hamlib.LevelRFPowerMeter, true, true},
-		{"COMP_METER", hamlib.LevelCompMeter, true, true},
-		{"VD_METER", hamlib.LevelVDMeter, true, true},
-		{"ID_METER", hamlib.LevelIDMeter, true, true},
+// applyFullProfile applies a profile's rig, audio, and func/level settings.
+// It reconnects the rig only if model or port changed. nil = disconnect.
+func (s *server) applyFullProfile(p *rigprofile.Profile) {
+	if p == nil {
+		s.rigMu.Lock()
+		if s.rig != nil {
+			s.rig.Close()
+			s.rig = nil
+		}
+		s.allFuncCaps = nil
+		s.allLevelCaps = nil
+		s.applyProfile(nil)
+		s.rigMu.Unlock()
+
+		s.audioMu.Lock()
+		s.stopAllAudioSessions()
+		s.captureIdx = -1
+		s.playbackIdx = -1
+		s.sampleRate = 48000
+		s.audioMu.Unlock()
+
+		s.broadcastCaps()
+		return
 	}
+
+	// Check if rig reconnect is needed
+	s.rigMu.RLock()
+	oldModel := s.currentModel
+	oldPort := s.currentPort
+	s.rigMu.RUnlock()
+
+	needReconnect := uint32(p.RigModel) != oldModel || p.SerialPort != oldPort
+
+	if needReconnect {
+		if err := s.reconnectRig(uint32(p.RigModel), p.SerialPort); err != nil {
+			log.Printf("[Profile] Rig reconnect failed: %v", err)
+		}
+	}
+
+	s.rigMu.Lock()
+	s.applyProfile(p)
+	s.rigMu.Unlock()
+
+	// Update audio config
+	s.audioMu.Lock()
+	audioChanged := s.captureIdx != p.CaptureDevice || s.playbackIdx != p.PlaybackDevice || s.sampleRate != uint32(p.SampleRate)
+	if audioChanged {
+		s.stopAllAudioSessions()
+	}
+	s.captureIdx = p.CaptureDevice
+	s.playbackIdx = p.PlaybackDevice
+	if p.SampleRate > 0 {
+		s.sampleRate = uint32(p.SampleRate)
+	}
+	s.audioMu.Unlock()
+
+	s.broadcastCaps()
 }
 
 // ---------------------------------------------------------------------------
@@ -192,19 +277,30 @@ type iceServerJSON struct {
 	Credential string   `json:"credential,omitempty"`
 }
 
+// alwaysReadLevels are meter levels polled regardless of active profile.
+var alwaysReadLevels = map[string]bool{
+	"STRENGTH": true,
+	"SWR":      true,
+	"ALC":      true,
+}
+
 type server struct {
 	rig    *hamlib.Rig
 	rigMu  sync.RWMutex
 	pollMu sync.Mutex // prevents pollQuick and pollFull from overlapping
 	hub    *hub
-	funcs  []FuncEntry
-	levels []LevelEntry
+
+	allFuncCaps     []FuncEntry  // full rig capabilities (unfiltered)
+	allLevelCaps    []LevelEntry
+	funcs           []FuncEntry  // active subset (filtered by profile)
+	levels          []LevelEntry
+	activeProfileID int64
+	rigProfileStore *rigprofile.Store
+
+	currentModel uint32 // track for reconnect optimization
+	currentPort  string
 
 	// pttOn is accessed atomically — no mutex needed.
-	// Hamlib has its own internal mutex that serialises serial port I/O,
-	// so we do NOT wrap rig calls in our own lock. This lets user commands
-	// slip in between individual poll reads instead of waiting for the
-	// entire poll cycle to finish.
 	pttOn atomic.Bool
 
 	// Audio session management
@@ -220,9 +316,6 @@ type server struct {
 
 // pollQuick reads fast-changing state (freq, PTT, S-meter, TX meters)
 // and broadcasts to all clients. Called at the fast interval (~1s).
-// Uses TryLock on pollMu to skip if another poll is in progress,
-// preventing command pileup on the serial port. User commands bypass
-// pollMu entirely and interleave via Hamlib's internal lock.
 func (s *server) pollQuick() {
 	if !s.pollMu.TryLock() {
 		return
@@ -255,44 +348,31 @@ func (s *server) pollQuick() {
 		})
 	}
 
-	// S-meter (always)
-	if val, err := s.rig.GetLevelInt(vfo, hamlib.LevelStrength); err == nil {
-		items = append(items, map[string]interface{}{
-			"param": "level",
-			"name":  "STRENGTH",
-			"value": val,
-		})
-	}
-
-	// TX meters: only poll when transmitting to reduce serial traffic
-	if s.pttOn.Load() {
-		if val, err := s.rig.GetLevelFloat(vfo, hamlib.LevelSWR); err == nil {
-			items = append(items, map[string]interface{}{
-				"param": "level",
-				"name":  "SWR",
-				"value": val,
-			})
+	// S-meter and TX meters (dynamic from caps)
+	tx := s.pttOn.Load()
+	for _, l := range s.levels {
+		if !l.ReadOnly {
+			continue
 		}
-		if val, err := s.rig.GetLevelFloat(vfo, hamlib.LevelALC); err == nil {
-			items = append(items, map[string]interface{}{
-				"param": "level",
-				"name":  "ALC",
-				"value": val,
-			})
+		if l.Name != "STRENGTH" && !tx {
+			continue
 		}
-		if val, err := s.rig.GetLevelFloat(vfo, hamlib.LevelRFPowerMeter); err == nil {
-			items = append(items, map[string]interface{}{
-				"param": "level",
-				"name":  "RFPOWER_METER",
-				"value": val,
-			})
-		}
-		if val, err := s.rig.GetLevelFloat(vfo, hamlib.LevelCompMeter); err == nil {
-			items = append(items, map[string]interface{}{
-				"param": "level",
-				"name":  "COMP_METER",
-				"value": val,
-			})
+		if l.IsFloat {
+			if val, err := s.rig.GetLevelFloat(vfo, l.Setting); err == nil {
+				items = append(items, map[string]interface{}{
+					"param": "level",
+					"name":  l.Name,
+					"value": val,
+				})
+			}
+		} else {
+			if val, err := s.rig.GetLevelInt(vfo, l.Setting); err == nil {
+				items = append(items, map[string]interface{}{
+					"param": "level",
+					"name":  l.Name,
+					"value": val,
+				})
+			}
 		}
 	}
 
@@ -367,7 +447,7 @@ func (s *server) pollFull() {
 
 	// Controllable levels (skip meters — they are polled in pollQuick)
 	for _, l := range s.levels {
-		if l.IsMeter {
+		if l.ReadOnly {
 			continue
 		}
 		if l.IsFloat {
@@ -415,7 +495,7 @@ func (s *server) handleCommand(msg inMsg) error {
 		}
 		pb := msg.Passband
 		if pb < 0 {
-			pb = hamlib.PassbandNoChange 
+			pb = hamlib.PassbandNoChange
 		}
 		return s.rig.SetMode(vfo, mode, pb)
 
@@ -452,6 +532,68 @@ func (s *server) handleCommand(msg inMsg) error {
 	}
 }
 
+// sendCaps sends the current rig capabilities to a single client.
+func (s *server) sendCaps(c *client) {
+	s.rigMu.RLock()
+	allFuncs := s.allFuncCaps
+	allLevels := s.allLevelCaps
+	funcs := s.funcs
+	levels := s.levels
+	activeProfile := s.activeProfileID
+	s.rigMu.RUnlock()
+	if allFuncs == nil {
+		allFuncs = []FuncEntry{}
+	}
+	if allLevels == nil {
+		allLevels = []LevelEntry{}
+	}
+	if funcs == nil {
+		funcs = []FuncEntry{}
+	}
+	if levels == nil {
+		levels = []LevelEntry{}
+	}
+	c.send(map[string]interface{}{
+		"type":          "caps",
+		"allFuncs":      allFuncs,
+		"allLevels":     allLevels,
+		"funcs":         funcs,
+		"levels":        levels,
+		"activeProfile": activeProfile,
+	})
+}
+
+// broadcastCaps sends the current rig capabilities to all connected clients.
+func (s *server) broadcastCaps() {
+	s.rigMu.RLock()
+	allFuncs := s.allFuncCaps
+	allLevels := s.allLevelCaps
+	funcs := s.funcs
+	levels := s.levels
+	activeProfile := s.activeProfileID
+	s.rigMu.RUnlock()
+	if allFuncs == nil {
+		allFuncs = []FuncEntry{}
+	}
+	if allLevels == nil {
+		allLevels = []LevelEntry{}
+	}
+	if funcs == nil {
+		funcs = []FuncEntry{}
+	}
+	if levels == nil {
+		levels = []LevelEntry{}
+	}
+	s.hub.broadcast(map[string]interface{}{
+		"type":          "caps",
+		"allFuncs":      allFuncs,
+		"allLevels":     allLevels,
+		"funcs":         funcs,
+		"levels":        levels,
+		"activeProfile": activeProfile,
+	})
+}
+
 // handleWS handles a WebSocket connection.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
@@ -468,7 +610,8 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("client connected: %s", r.RemoteAddr)
 
-	// Send full state immediately on connect
+	// Send capabilities and full state on connect
+	s.sendCaps(c)
 	s.pollFull()
 
 	for {
@@ -624,6 +767,12 @@ func (s *server) reconnectRig(model uint32, port string) error {
 		s.rig.Close()
 		s.rig = nil
 	}
+	s.funcs = nil
+	s.levels = nil
+	s.allFuncCaps = nil
+	s.allLevelCaps = nil
+	s.currentModel = model
+	s.currentPort = port
 
 	var rig *hamlib.Rig
 	var err error
@@ -633,12 +782,23 @@ func (s *server) reconnectRig(model uint32, port string) error {
 		rig, err = hamlib.Open(model)
 	}
 	if err != nil {
-		log.Printf("[Settings] Failed to open rig model=%d port=%q: %v", model, port, err)
+		log.Printf("[Profile] Failed to open rig model=%d port=%q: %v", model, port, err)
 		return err
 	}
 
 	s.rig = rig
-	log.Printf("[Settings] Rig reconnected: model=%d port=%q info=%q", model, port, rig.GetInfo())
+	s.allFuncCaps, s.allLevelCaps = capsFromRig(rig)
+	// Re-apply current profile against new caps
+	if s.activeProfileID > 0 && s.rigProfileStore != nil {
+		if p, _ := s.rigProfileStore.Get(s.activeProfileID); p != nil {
+			s.applyProfile(p)
+		} else {
+			s.applyProfile(nil)
+		}
+	} else {
+		s.applyProfile(nil)
+	}
+	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, rig.GetInfo())
 	return nil
 }
 
@@ -689,26 +849,23 @@ func (s *server) handleDevicesSerial(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func main() {
-	// Rig flags
-	model := flag.Uint("model", uint(hamlib.ModelDummy), "Hamlib rig model ID")
-	port := flag.String("port", "", "Serial port or network address")
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	quickMs := flag.Int("quick-poll", 1000, "Fast polling interval in ms (freq, PTT, S-meter)")
 	slowMs := flag.Int("slow-poll", 5000, "Slow polling interval in ms (mode, VFO, funcs, levels)")
 	debug := flag.Int("debug", hamlib.DebugNone, "Hamlib debug level (0-5)")
 	staticDir := flag.String("static", "../client/dist/neko-control/browser", "Path to static web files")
-
-	// Audio flags
 	listDevices := flag.Bool("list-devices", false, "List available audio devices and exit")
-	captureIdx := flag.Int("capture", -1, "Capture (microphone) device index (-1 = default)")
-	playbackIdx := flag.Int("playback", -1, "Playback (speaker) device index (-1 = default)")
 	stunURL := flag.String("stun", "stun:stun.cloudflare.com:3478", "STUN server URL")
 	turnURL := flag.String("turn-url", "", "TURN server URL (e.g. turn:example.com:3478)")
 	turnUser := flag.String("turn-user", "", "TURN server username")
 	turnPass := flag.String("turn-pass", "", "TURN server password")
+	dbPath := flag.String("db", "neko.db", "Path to SQLite database")
 
-	// EQ store
-	eqDB := flag.String("eq-db", "weq.db", "Path to SQLite database (EQ profiles + app settings)")
+	// Fallback flags: used when no active profile exists
+	model := flag.Uint("model", 0, "Hamlib rig model ID (fallback when no profile)")
+	port := flag.String("port", "", "Serial port (fallback when no profile)")
+	captureIdx := flag.Int("capture", -1, "Capture device index (fallback when no profile)")
+	playbackIdx := flag.Int("playback", -1, "Playback device index (fallback when no profile)")
 
 	flag.Parse()
 
@@ -721,34 +878,6 @@ func main() {
 	}
 
 	hamlib.SetDebugLevel(*debug)
-
-	// Open settings store (same DB file as EQ)
-	settingsStore, err := settingstore.Open(*eqDB)
-	if err != nil {
-		log.Fatalf("Failed to open settings database: %v", err)
-	}
-	defer settingsStore.Close()
-
-	// Load saved settings; CLI flags are fallbacks
-	effectiveModel := *model
-	effectivePort := *port
-	effectiveCaptureIdx := *captureIdx
-	effectivePlaybackIdx := *playbackIdx
-	effectiveSampleRate := uint32(48000)
-
-	if saved, err := settingsStore.Get(); err == nil && saved != nil {
-		log.Printf("[Settings] Loaded saved settings: model=%d port=%q capture=%d playback=%d sampleRate=%d",
-			saved.RigModel, saved.SerialPort, saved.CaptureDevice, saved.PlaybackDevice, saved.SampleRate)
-		effectiveModel = uint(saved.RigModel)
-		effectivePort = saved.SerialPort
-		effectiveCaptureIdx = saved.CaptureDevice
-		effectivePlaybackIdx = saved.PlaybackDevice
-		if saved.SampleRate > 0 {
-			effectiveSampleRate = uint32(saved.SampleRate)
-		}
-	} else {
-		log.Println("[Settings] No saved settings found, using CLI defaults")
-	}
 
 	// Build ICE servers
 	var iceServers []webrtc.ICEServer
@@ -769,31 +898,77 @@ func main() {
 		log.Printf("ICE server: %v", s.URLs)
 	}
 
-	// Open rig (non-fatal: server starts even if the rig is unavailable)
-	var rig *hamlib.Rig
-	if effectivePort != "" {
-		rig, err = hamlib.OpenWithPort(uint32(effectiveModel), effectivePort)
-	} else {
-		rig, err = hamlib.Open(uint32(effectiveModel))
-	}
+	// Open rig profile store
+	rigProfileStore, err := rigprofile.Open(*dbPath)
 	if err != nil {
-		log.Printf("WARNING: Failed to open rig: %v — starting without rig (use Settings to reconnect)", err)
-	} else {
-		defer rig.Close()
-		log.Printf("Rig opened: model=%d port=%q info=%q", effectiveModel, effectivePort, rig.GetInfo())
+		log.Fatalf("Failed to open rig profile database: %v", err)
 	}
-	log.Printf("Audio config: capture=%d, playback=%d, sampleRate=%d (use -list-devices to see available)", effectiveCaptureIdx, effectivePlaybackIdx, effectiveSampleRate)
+	defer rigProfileStore.Close()
 
 	srv := &server{
-		rig:         rig,
-		hub:         newHub(),
-		funcs:       defaultFuncs(),
-		levels:      defaultLevels(),
-		captureIdx:  effectiveCaptureIdx,
-		playbackIdx: effectivePlaybackIdx,
-		sampleRate:  effectiveSampleRate,
-		iceServers:  iceServers,
+		hub:             newHub(),
+		rigProfileStore: rigProfileStore,
+		captureIdx:      -1,
+		playbackIdx:     -1,
+		sampleRate:      48000,
+		iceServers:      iceServers,
 	}
+
+	// Load active profile and connect rig (if any)
+	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
+		log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q",
+			activeProfile.ID, activeProfile.Name, activeProfile.RigModel, activeProfile.SerialPort)
+		srv.captureIdx = activeProfile.CaptureDevice
+		srv.playbackIdx = activeProfile.PlaybackDevice
+		if activeProfile.SampleRate > 0 {
+			srv.sampleRate = uint32(activeProfile.SampleRate)
+		}
+
+		srv.currentModel = uint32(activeProfile.RigModel)
+		srv.currentPort = activeProfile.SerialPort
+
+		var rig *hamlib.Rig
+		if activeProfile.SerialPort != "" {
+			rig, err = hamlib.OpenWithPort(uint32(activeProfile.RigModel), activeProfile.SerialPort)
+		} else {
+			rig, err = hamlib.Open(uint32(activeProfile.RigModel))
+		}
+		if err != nil {
+			log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
+		} else {
+			srv.rig = rig
+			defer rig.Close()
+			log.Printf("Rig opened: model=%d port=%q info=%q", activeProfile.RigModel, activeProfile.SerialPort, rig.GetInfo())
+		}
+		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
+		srv.applyProfile(activeProfile)
+	} else if *model > 0 {
+		// CLI fallback: no active profile but -model was specified
+		log.Printf("[CLI] Using fallback flags: model=%d port=%q capture=%d playback=%d", *model, *port, *captureIdx, *playbackIdx)
+		srv.captureIdx = *captureIdx
+		srv.playbackIdx = *playbackIdx
+		srv.currentModel = uint32(*model)
+		srv.currentPort = *port
+
+		var rig *hamlib.Rig
+		if *port != "" {
+			rig, err = hamlib.OpenWithPort(uint32(*model), *port)
+		} else {
+			rig, err = hamlib.Open(uint32(*model))
+		}
+		if err != nil {
+			log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
+		} else {
+			srv.rig = rig
+			defer rig.Close()
+			log.Printf("Rig opened: model=%d port=%q info=%q", *model, *port, rig.GetInfo())
+		}
+		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
+		srv.applyProfile(nil)
+	} else {
+		log.Println("[Profile] No active profile — starting disconnected")
+	}
+	log.Printf("Audio config: capture=%d, playback=%d, sampleRate=%d", srv.captureIdx, srv.playbackIdx, srv.sampleRate)
 
 	// Fast polling: freq, PTT, S-meter, TX meters
 	go func() {
@@ -823,36 +998,24 @@ func main() {
 	http.HandleFunc("/audio/ws", srv.handleAudioWS)
 
 	// HTTP routes — mic EQ profiles
-	eqStore, err := eqstore.Open(*eqDB)
+	eqStore, err := eqstore.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("Failed to open EQ database: %v", err)
 	}
 	defer eqStore.Close()
 	eqStore.RegisterRoutes(http.DefaultServeMux)
 
+	// HTTP routes — rig profiles
+	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {
+		srv.applyFullProfile(p)
+	})
+
 	// HTTP routes — device enumeration
 	http.HandleFunc("/api/devices/rigs", srv.handleDevicesRigs)
 	http.HandleFunc("/api/devices/audio", srv.handleDevicesAudio)
 	http.HandleFunc("/api/devices/serial", srv.handleDevicesSerial)
 
-	// HTTP routes — app settings
-	settingsStore.RegisterRoutes(http.DefaultServeMux, func(st settingstore.Settings) {
-		srv.audioMu.Lock()
-		srv.stopAllAudioSessions()
-		srv.audioMu.Unlock()
-
-		srv.captureIdx = st.CaptureDevice
-		srv.playbackIdx = st.PlaybackDevice
-		if st.SampleRate > 0 {
-			srv.sampleRate = uint32(st.SampleRate)
-		}
-
-		if err := srv.reconnectRig(uint32(st.RigModel), st.SerialPort); err != nil {
-			log.Printf("[Settings] Rig reconnect failed: %v", err)
-		}
-	})
-
-	log.Printf("Database: %s", *eqDB)
+	log.Printf("Database: %s", *dbPath)
 
 	// Static files
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))
