@@ -30,7 +30,7 @@ jobs:
             goos: darwin
             goarch: arm64
             artifact: neko-control-darwin-arm64
-          - os: macos-13
+          - os: macos-15-intel
             goos: darwin
             goarch: amd64
             artifact: neko-control-darwin-amd64
@@ -54,7 +54,7 @@ jobs:
         if: matrix.goos == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libasound2-dev libudev-dev
+          sudo apt-get install -y build-essential libasound2-dev libudev-dev libopus-dev libopusfile-dev
           curl -L https://github.com/Hamlib/Hamlib/releases/download/${{ env.HAMLIB_VERSION }}/hamlib-${{ env.HAMLIB_VERSION }}.tar.gz | tar xz
           cd hamlib-${{ env.HAMLIB_VERSION }}
           ./configure --prefix=/usr/local --disable-shared --enable-static --without-readline
@@ -66,10 +66,10 @@ jobs:
       - name: Install dependencies (macOS)
         if: matrix.goos == 'darwin'
         run: |
-          brew install automake libtool
+          brew install automake libtool opus opusfile
           curl -L https://github.com/Hamlib/Hamlib/releases/download/${{ env.HAMLIB_VERSION }}/hamlib-${{ env.HAMLIB_VERSION }}.tar.gz | tar xz
           cd hamlib-${{ env.HAMLIB_VERSION }}
-          ./configure --prefix=/usr/local --disable-shared --enable-static --without-readline
+          ./configure --prefix=/usr/local --disable-shared --enable-static --without-readline --without-libusb
           make -j$(sysctl -n hw.ncpu)
           sudo make install
 
@@ -81,8 +81,12 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
+            mingw-w64-ucrt-x86_64-go
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-opusfile
+            mingw-w64-ucrt-x86_64-libogg
             make
             autoconf
             automake
@@ -116,10 +120,10 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          export PATH="/ucrt64/bin:$PATH"
+          export PATH="/ucrt64/bin:$(cygpath "$GOROOT")/bin:$PATH"
           export PKG_CONFIG_PATH="/ucrt64/lib/pkgconfig"
           export CGO_CFLAGS="-I/ucrt64/include"
-          export CGO_LDFLAGS="-L/ucrt64/lib -lhamlib -static"
+          export CGO_LDFLAGS="-L/ucrt64/lib -lhamlib -lopus -lopusfile -logg -lws2_32 -liphlpapi -static"
           go build -ldflags="-s -w" -o ${{ matrix.artifact }}.exe ./cmd/server/
 
       # ── Upload artifact ──
