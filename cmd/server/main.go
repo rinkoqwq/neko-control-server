@@ -94,8 +94,9 @@ func main() {
 
 	// Load active profile and connect rig (if any)
 	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
-		log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q",
-			activeProfile.ID, activeProfile.Name, activeProfile.RigModel, activeProfile.SerialPort)
+		log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q baud=%d stop=%d",
+			activeProfile.ID, activeProfile.Name, activeProfile.RigModel, activeProfile.SerialPort,
+			activeProfile.BaudRate, activeProfile.StopBits)
 		srv.captureIdx = activeProfile.CaptureDevice
 		srv.playbackIdx = activeProfile.PlaybackDevice
 		if activeProfile.SampleRate > 0 {
@@ -104,10 +105,12 @@ func main() {
 
 		srv.currentModel = uint32(activeProfile.RigModel)
 		srv.currentPort = activeProfile.SerialPort
+		srv.currentBaudRate = activeProfile.BaudRate
+		srv.currentStopBits = activeProfile.StopBits
 
 		var rig *hamlib.Rig
 		if activeProfile.SerialPort != "" {
-			rig, err = hamlib.OpenWithPort(uint32(activeProfile.RigModel), activeProfile.SerialPort)
+			rig, err = hamlib.OpenWithPort(uint32(activeProfile.RigModel), activeProfile.SerialPort, activeProfile.BaudRate, activeProfile.StopBits)
 		} else {
 			rig, err = hamlib.Open(uint32(activeProfile.RigModel))
 		}
@@ -130,7 +133,7 @@ func main() {
 
 		var rig *hamlib.Rig
 		if *port != "" {
-			rig, err = hamlib.OpenWithPort(uint32(*model), *port)
+			rig, err = hamlib.OpenWithPort(uint32(*model), *port, 0, 0)
 		} else {
 			rig, err = hamlib.Open(uint32(*model))
 		}

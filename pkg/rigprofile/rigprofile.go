@@ -17,6 +17,8 @@ type Profile struct {
 	Name           string   `json:"name"`
 	RigModel       int      `json:"rig_model"`
 	SerialPort     string   `json:"serial_port"`
+	BaudRate       int      `json:"baud_rate"`
+	StopBits       int      `json:"stop_bits"`
 	CaptureDevice  int      `json:"capture_device"`
 	PlaybackDevice int      `json:"playback_device"`
 	SampleRate     int      `json:"sample_rate"`
@@ -44,6 +46,8 @@ func Open(path string) (*Store, error) {
 		name            TEXT    NOT NULL,
 		rig_model       INTEGER NOT NULL DEFAULT 1,
 		serial_port     TEXT    NOT NULL DEFAULT '',
+		baud_rate       INTEGER NOT NULL DEFAULT 0,
+		stop_bits       INTEGER NOT NULL DEFAULT 0,
 		capture_device  INTEGER NOT NULL DEFAULT -1,
 		playback_device INTEGER NOT NULL DEFAULT -1,
 		sample_rate     INTEGER NOT NULL DEFAULT 48000,
@@ -62,6 +66,8 @@ func Open(path string) (*Store, error) {
 	for _, col := range []string{
 		"rig_model       INTEGER NOT NULL DEFAULT 1",
 		"serial_port     TEXT    NOT NULL DEFAULT ''",
+		"baud_rate       INTEGER NOT NULL DEFAULT 0",
+		"stop_bits       INTEGER NOT NULL DEFAULT 0",
 		"capture_device  INTEGER NOT NULL DEFAULT -1",
 		"playback_device INTEGER NOT NULL DEFAULT -1",
 		"sample_rate     INTEGER NOT NULL DEFAULT 48000",
@@ -85,7 +91,8 @@ func scanProfile(sc scanner) (*Profile, error) {
 	var funcsJSON, levelsJSON string
 	var isActive int
 	err := sc.Scan(&p.ID, &p.Name,
-		&p.RigModel, &p.SerialPort, &p.CaptureDevice, &p.PlaybackDevice, &p.SampleRate,
+		&p.RigModel, &p.SerialPort, &p.BaudRate, &p.StopBits,
+		&p.CaptureDevice, &p.PlaybackDevice, &p.SampleRate,
 		&funcsJSON, &levelsJSON, &isActive, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -102,7 +109,7 @@ func scanProfile(sc scanner) (*Profile, error) {
 	return &p, nil
 }
 
-const selectCols = "id, name, rig_model, serial_port, capture_device, playback_device, sample_rate, funcs, levels, is_active, created_at, updated_at"
+const selectCols = "id, name, rig_model, serial_port, baud_rate, stop_bits, capture_device, playback_device, sample_rate, funcs, levels, is_active, created_at, updated_at"
 
 func (s *Store) List() ([]Profile, error) {
 	rows, err := s.db.Query("SELECT " + selectCols + " FROM rig_profiles ORDER BY id")
@@ -144,9 +151,9 @@ func (s *Store) Add(p *Profile) (int64, error) {
 	levelsJSON, _ := json.Marshal(p.Levels)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.Exec(
-		`INSERT INTO rig_profiles (name, rig_model, serial_port, capture_device, playback_device, sample_rate, funcs, levels, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.Name, p.RigModel, p.SerialPort, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
+		`INSERT INTO rig_profiles (name, rig_model, serial_port, baud_rate, stop_bits, capture_device, playback_device, sample_rate, funcs, levels, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.Name, p.RigModel, p.SerialPort, p.BaudRate, p.StopBits, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
 		string(funcsJSON), string(levelsJSON), now, now,
 	)
 	if err != nil {
@@ -160,8 +167,8 @@ func (s *Store) Update(p *Profile) error {
 	levelsJSON, _ := json.Marshal(p.Levels)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.Exec(
-		`UPDATE rig_profiles SET name = ?, rig_model = ?, serial_port = ?, capture_device = ?, playback_device = ?, sample_rate = ?, funcs = ?, levels = ?, updated_at = ? WHERE id = ?`,
-		p.Name, p.RigModel, p.SerialPort, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
+		`UPDATE rig_profiles SET name = ?, rig_model = ?, serial_port = ?, baud_rate = ?, stop_bits = ?, capture_device = ?, playback_device = ?, sample_rate = ?, funcs = ?, levels = ?, updated_at = ? WHERE id = ?`,
+		p.Name, p.RigModel, p.SerialPort, p.BaudRate, p.StopBits, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
 		string(funcsJSON), string(levelsJSON), now, p.ID,
 	)
 	if err != nil {

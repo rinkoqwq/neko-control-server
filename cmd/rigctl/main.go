@@ -82,7 +82,7 @@ func openRig() *hamlib.Rig {
 	var rig *hamlib.Rig
 	var err error
 	if *fPort != "" {
-		rig, err = hamlib.OpenWithPort(uint32(*fModel), *fPort)
+		rig, err = hamlib.OpenWithPort(uint32(*fModel), *fPort, 0, 0)
 	} else {
 		rig, err = hamlib.Open(uint32(*fModel))
 	}

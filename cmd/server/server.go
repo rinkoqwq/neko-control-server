@@ -73,8 +73,10 @@ type server struct {
 	activeProfileID int64
 	rigProfileStore *rigprofile.Store
 
-	currentModel uint32 // track for reconnect optimization
-	currentPort  string
+	currentModel    uint32 // track for reconnect optimization
+	currentPort     string
+	currentBaudRate int
+	currentStopBits int
 
 	// pttOn is accessed atomically — no mutex needed.
 	pttOn atomic.Bool
@@ -200,12 +202,14 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 	s.rigMu.RLock()
 	oldModel := s.currentModel
 	oldPort := s.currentPort
+	oldBaud := s.currentBaudRate
+	oldStop := s.currentStopBits
 	s.rigMu.RUnlock()
 
-	needReconnect := uint32(p.RigModel) != oldModel || p.SerialPort != oldPort
+	needReconnect := uint32(p.RigModel) != oldModel || p.SerialPort != oldPort || p.BaudRate != oldBaud || p.StopBits != oldStop
 
 	if needReconnect {
-		if err := s.reconnectRig(uint32(p.RigModel), p.SerialPort); err != nil {
+		if err := s.reconnectRig(uint32(p.RigModel), p.SerialPort, p.BaudRate, p.StopBits); err != nil {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
 		}
 	}
@@ -231,7 +235,7 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 }
 
 // reconnectRig closes the current rig and opens a new one with the given model/port.
-func (s *server) reconnectRig(model uint32, port string) error {
+func (s *server) reconnectRig(model uint32, port string, baudRate, stopBits int) error {
 	s.rigMu.Lock()
 	defer s.rigMu.Unlock()
 
@@ -245,11 +249,13 @@ func (s *server) reconnectRig(model uint32, port string) error {
 	s.allLevelCaps = nil
 	s.currentModel = model
 	s.currentPort = port
+	s.currentBaudRate = baudRate
+	s.currentStopBits = stopBits
 
 	var rig *hamlib.Rig
 	var err error
 	if port != "" {
-		rig, err = hamlib.OpenWithPort(model, port)
+		rig, err = hamlib.OpenWithPort(model, port, baudRate, stopBits)
 	} else {
 		rig, err = hamlib.Open(model)
 	}

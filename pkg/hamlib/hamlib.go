@@ -380,20 +380,37 @@ func Open(model uint32) (*Rig, error) {
 }
 
 // OpenWithPort initializes a rig with the given serial/network port and opens it.
-func OpenWithPort(model uint32, port string) (*Rig, error) {
+// baudRate and stopBits are optional — pass 0 to use the rig's default values.
+func OpenWithPort(model uint32, port string, baudRate, stopBits int) (*Rig, error) {
 	handle := C.rig_init(C.rig_model_t(model))
 	if handle == nil {
 		return nil, fmt.Errorf("hamlib: rig_init failed for model %d", model)
 	}
 
-	cPathname := C.CString("rig_pathname")
-	defer C.free(unsafe.Pointer(cPathname))
-	tok := C.rig_token_lookup(handle, cPathname)
-	cPort := C.CString(port)
-	defer C.free(unsafe.Pointer(cPort))
-	if err := checkError(C.rig_set_conf(handle, tok, cPort)); err != nil {
+	setConf := func(name, value string) error {
+		cName := C.CString(name)
+		defer C.free(unsafe.Pointer(cName))
+		tok := C.rig_token_lookup(handle, cName)
+		cVal := C.CString(value)
+		defer C.free(unsafe.Pointer(cVal))
+		return checkError(C.rig_set_conf(handle, tok, cVal))
+	}
+
+	if err := setConf("rig_pathname", port); err != nil {
 		C.rig_cleanup(handle)
 		return nil, fmt.Errorf("hamlib: set rig_pathname: %w", err)
+	}
+	if baudRate > 0 {
+		if err := setConf("serial_speed", fmt.Sprintf("%d", baudRate)); err != nil {
+			C.rig_cleanup(handle)
+			return nil, fmt.Errorf("hamlib: set serial_speed: %w", err)
+		}
+	}
+	if stopBits > 0 {
+		if err := setConf("stop_bits", fmt.Sprintf("%d", stopBits)); err != nil {
+			C.rig_cleanup(handle)
+			return nil, fmt.Errorf("hamlib: set stop_bits: %w", err)
+		}
 	}
 
 	if err := checkError(C.rig_open(handle)); err != nil {
