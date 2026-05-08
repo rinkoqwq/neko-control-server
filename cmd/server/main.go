@@ -38,6 +38,7 @@ func main() {
 	turnUser := flag.String("turn-user", "", "TURN server username")
 	turnPass := flag.String("turn-pass", "", "TURN server password")
 	dbPath := flag.String("db", "neko.db", "Path to SQLite database")
+	rigctldAddr := flag.String("rigctld", ":4532", "rigctld TCP listen address (empty to disable)")
 
 	// Fallback flags: used when no active profile exists
 	model := flag.Uint("model", 0, "Hamlib rig model ID (fallback when no profile)")
@@ -197,6 +198,11 @@ func main() {
 	http.HandleFunc("/api/devices/serial", srv.handleDevicesSerial)
 
 	log.Printf("Database: %s", *dbPath)
+
+	// rigctld-compatible TCP server
+	if *rigctldAddr != "" {
+		go srv.startRigctld(*rigctldAddr)
+	}
 
 	// Static files
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))

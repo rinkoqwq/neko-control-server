@@ -1122,8 +1122,38 @@ func ParseRptrShift(name string) int {
 }
 
 // ===========================================================================
-// Rig capabilities
+// Rig capabilities (bitmask accessors for rigctld dump_state)
 // ===========================================================================
+
+// RigModel returns the rig model ID from the capabilities.
+func (r *Rig) RigModel() uint32 { return uint32(r.handle.caps.rig_model) }
+
+// HasGetFunc returns the bitmask of gettable functions.
+func (r *Rig) HasGetFunc() uint64 { return uint64(r.handle.caps.has_get_func) }
+
+// HasSetFunc returns the bitmask of settable functions.
+func (r *Rig) HasSetFunc() uint64 { return uint64(r.handle.caps.has_set_func) }
+
+// HasGetLevel returns the bitmask of gettable levels.
+func (r *Rig) HasGetLevel() uint64 { return uint64(r.handle.caps.has_get_level) }
+
+// HasSetLevel returns the bitmask of settable levels.
+func (r *Rig) HasSetLevel() uint64 { return uint64(r.handle.caps.has_set_level) }
+
+// HasGetParm returns the bitmask of gettable parameters.
+func (r *Rig) HasGetParm() uint64 { return uint64(r.handle.caps.has_get_parm) }
+
+// HasSetParm returns the bitmask of settable parameters.
+func (r *Rig) HasSetParm() uint64 { return uint64(r.handle.caps.has_set_parm) }
+
+// MaxRIT returns the maximum RIT offset in Hz.
+func (r *Rig) MaxRIT() int64 { return int64(r.handle.caps.max_rit) }
+
+// MaxXIT returns the maximum XIT offset in Hz.
+func (r *Rig) MaxXIT() int64 { return int64(r.handle.caps.max_xit) }
+
+// MaxIFShift returns the maximum IF shift in Hz.
+func (r *Rig) MaxIFShift() int64 { return int64(r.handle.caps.max_ifshift) }
 
 // FuncCap describes a rig function capability.
 type FuncCap struct {
