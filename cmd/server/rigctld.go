@@ -130,6 +130,12 @@ func (s *server) rigctldExec(cmd, args string) (string, bool) {
 		return s.rigctldSetXIT(args), false
 
 	// --- special ---
+	case "w", "\\get_powerstat":
+		return s.rigctldGetPowerStat(), false
+	case "W", "\\set_powerstat":
+		return rprt(0), false
+	case "_", "\\get_info":
+		return s.rigctldGetInfo(), false
 	case "\\dump_state":
 		return s.rigctldDumpState(), false
 	case "\\chk_vfo":
@@ -302,6 +308,24 @@ func (s *server) rigctldGetXIT() string {
 		}
 		return fmt.Sprintf("%d\n", xit)
 	})
+}
+
+func (s *server) rigctldGetPowerStat() string {
+	s.rigMu.RLock()
+	defer s.rigMu.RUnlock()
+	if s.rig == nil {
+		return "0\n"
+	}
+	return "1\n"
+}
+
+func (s *server) rigctldGetInfo() string {
+	s.rigMu.RLock()
+	defer s.rigMu.RUnlock()
+	if s.rig == nil {
+		return "No rig\n"
+	}
+	return s.rig.GetInfo() + "\n"
 }
 
 // ---------------------------------------------------------------------------
