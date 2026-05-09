@@ -1121,6 +1121,25 @@ func ParseRptrShift(name string) int {
 	return int(C.rig_parse_rptr_shift(cName))
 }
 
+// SendRaw sends raw bytes to the rig and returns the reply.
+func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
+	reply := make([]byte, 512)
+	term := C.uchar(0x0a) // LF terminator
+	rc := C.rig_send_raw(r.handle,
+		(*C.uchar)(unsafe.Pointer(&cmd[0])), C.int(len(cmd)),
+		(*C.uchar)(unsafe.Pointer(&reply[0])), C.int(len(reply)),
+		&term)
+	if err := checkError(rc); err != nil {
+		return nil, err
+	}
+	// Trim trailing zeros
+	n := len(reply)
+	for n > 0 && reply[n-1] == 0 {
+		n--
+	}
+	return reply[:n], nil
+}
+
 // ===========================================================================
 // Rig capabilities (bitmask accessors for rigctld dump_state)
 // ===========================================================================

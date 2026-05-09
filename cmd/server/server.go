@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
+	"net/http"
 	"sync"
 	"sync/atomic"
 
@@ -278,4 +280,43 @@ func (s *server) reconnectRig(model uint32, port string, baudRate, stopBits int)
 	}
 	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, rig.GetInfo())
 	return nil
+}
+
+func (s *server) handleSendCommand(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid or empty command"})
+		return
+	}
+
+	s.rigMu.RLock()
+	rig := s.rig
+	s.rigMu.RUnlock()
+
+	if rig == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "rig not connected"})
+		return
+	}
+
+	reply, err := rig.SendRaw([]byte(body.Command))
+	if err != nil {
+		log.Printf("[SendCommand] error: %v", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"reply": string(reply)})
 }

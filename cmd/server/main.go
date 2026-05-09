@@ -206,6 +206,9 @@ func main() {
 	http.HandleFunc("/api/devices/audio", srv.handleDevicesAudio)
 	http.HandleFunc("/api/devices/serial", srv.handleDevicesSerial)
 
+	// HTTP routes — raw command
+	http.HandleFunc("/api/rig/send-command", srv.handleSendCommand)
+
 	log.Printf("Database: %s", *dbPath)
 
 	// rigctld-compatible TCP server

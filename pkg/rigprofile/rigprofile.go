@@ -12,18 +12,25 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// CustomButton defines a user-configured button that sends a raw serial command.
+type CustomButton struct {
+	Label   string `json:"label"`
+	Command string `json:"command"`
+}
+
 // ProfileData holds all rig configuration stored as a JSON blob.
 // New fields get zero-value defaults automatically — no DB migration needed.
 type ProfileData struct {
-	RigModel       int      `json:"rig_model"`
-	SerialPort     string   `json:"serial_port"`
-	BaudRate       int      `json:"baud_rate"`
-	StopBits       int      `json:"stop_bits"`
-	CaptureDevice  int      `json:"capture_device"`
-	PlaybackDevice int      `json:"playback_device"`
-	SampleRate     int      `json:"sample_rate"`
-	Funcs          []string `json:"funcs"`
-	Levels         []string `json:"levels"`
+	RigModel       int            `json:"rig_model"`
+	SerialPort     string         `json:"serial_port"`
+	BaudRate       int            `json:"baud_rate"`
+	StopBits       int            `json:"stop_bits"`
+	CaptureDevice  int            `json:"capture_device"`
+	PlaybackDevice int            `json:"playback_device"`
+	SampleRate     int            `json:"sample_rate"`
+	Funcs          []string       `json:"funcs"`
+	Levels         []string       `json:"levels"`
+	CustomButtons  []CustomButton `json:"custom_buttons"`
 }
 
 // Profile is a saved rig configuration.
@@ -86,6 +93,9 @@ func scanProfile(sc scanner) (*Profile, error) {
 	}
 	if p.Data.Levels == nil {
 		p.Data.Levels = []string{}
+	}
+	if p.Data.CustomButtons == nil {
+		p.Data.CustomButtons = []CustomButton{}
 	}
 	p.IsActive = isActive != 0
 	return &p, nil
