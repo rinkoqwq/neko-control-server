@@ -24,6 +24,7 @@ import (
 	"go-rig-control/pkg/eqstore"
 	"go-rig-control/pkg/hamlib"
 	"go-rig-control/pkg/rigprofile"
+	"go-rig-control/pkg/settingstore"
 )
 
 func main() {
@@ -96,31 +97,31 @@ func main() {
 	// Load active profile and connect rig (if any)
 	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
 		log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q baud=%d stop=%d",
-			activeProfile.ID, activeProfile.Name, activeProfile.RigModel, activeProfile.SerialPort,
-			activeProfile.BaudRate, activeProfile.StopBits)
-		srv.captureIdx = activeProfile.CaptureDevice
-		srv.playbackIdx = activeProfile.PlaybackDevice
-		if activeProfile.SampleRate > 0 {
-			srv.sampleRate = uint32(activeProfile.SampleRate)
+			activeProfile.ID, activeProfile.Name, activeProfile.Data.RigModel, activeProfile.Data.SerialPort,
+			activeProfile.Data.BaudRate, activeProfile.Data.StopBits)
+		srv.captureIdx = activeProfile.Data.CaptureDevice
+		srv.playbackIdx = activeProfile.Data.PlaybackDevice
+		if activeProfile.Data.SampleRate > 0 {
+			srv.sampleRate = uint32(activeProfile.Data.SampleRate)
 		}
 
-		srv.currentModel = uint32(activeProfile.RigModel)
-		srv.currentPort = activeProfile.SerialPort
-		srv.currentBaudRate = activeProfile.BaudRate
-		srv.currentStopBits = activeProfile.StopBits
+		srv.currentModel = uint32(activeProfile.Data.RigModel)
+		srv.currentPort = activeProfile.Data.SerialPort
+		srv.currentBaudRate = activeProfile.Data.BaudRate
+		srv.currentStopBits = activeProfile.Data.StopBits
 
 		var rig *hamlib.Rig
-		if activeProfile.SerialPort != "" {
-			rig, err = hamlib.OpenWithPort(uint32(activeProfile.RigModel), activeProfile.SerialPort, activeProfile.BaudRate, activeProfile.StopBits)
+		if activeProfile.Data.SerialPort != "" {
+			rig, err = hamlib.OpenWithPort(uint32(activeProfile.Data.RigModel), activeProfile.Data.SerialPort, activeProfile.Data.BaudRate, activeProfile.Data.StopBits)
 		} else {
-			rig, err = hamlib.Open(uint32(activeProfile.RigModel))
+			rig, err = hamlib.Open(uint32(activeProfile.Data.RigModel))
 		}
 		if err != nil {
 			log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
 		} else {
 			srv.rig = rig
 			defer rig.Close()
-			log.Printf("Rig opened: model=%d port=%q info=%q", activeProfile.RigModel, activeProfile.SerialPort, rig.GetInfo())
+			log.Printf("Rig opened: model=%d port=%q info=%q", activeProfile.Data.RigModel, activeProfile.Data.SerialPort, rig.GetInfo())
 		}
 		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
 		srv.applyProfile(activeProfile)
@@ -186,6 +187,14 @@ func main() {
 	}
 	defer eqStore.Close()
 	eqStore.RegisterRoutes(http.DefaultServeMux)
+
+	// HTTP routes — app settings
+	appSettings, err := settingstore.Open(*dbPath)
+	if err != nil {
+		log.Fatalf("Failed to open settings database: %v", err)
+	}
+	defer appSettings.Close()
+	appSettings.RegisterRoutes(http.DefaultServeMux, nil)
 
 	// HTTP routes — rig profiles
 	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {

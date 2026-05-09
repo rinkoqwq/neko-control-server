@@ -8,13 +8,13 @@ import (
 	"net/http"
 	"time"
 
+
 	_ "modernc.org/sqlite"
 )
 
-// Profile represents one rig control profile.
-type Profile struct {
-	ID             int64    `json:"id"`
-	Name           string   `json:"name"`
+// ProfileData holds all rig configuration stored as a JSON blob.
+// New fields get zero-value defaults automatically — no DB migration needed.
+type ProfileData struct {
 	RigModel       int      `json:"rig_model"`
 	SerialPort     string   `json:"serial_port"`
 	BaudRate       int      `json:"baud_rate"`
@@ -24,9 +24,16 @@ type Profile struct {
 	SampleRate     int      `json:"sample_rate"`
 	Funcs          []string `json:"funcs"`
 	Levels         []string `json:"levels"`
-	IsActive       bool     `json:"isActive"`
-	CreatedAt      string   `json:"created_at"`
-	UpdatedAt      string   `json:"updated_at"`
+}
+
+// Profile is a saved rig configuration.
+type Profile struct {
+	ID        int64       `json:"id"`
+	Name      string      `json:"name"`
+	Data      ProfileData `json:"data"`
+	IsActive  bool        `json:"isActive"`
+	CreatedAt string      `json:"created_at"`
+	UpdatedAt string      `json:"updated_at"`
 }
 
 // Store wraps the SQLite database for rig profiles.
@@ -42,37 +49,16 @@ func Open(path string) (*Store, error) {
 	}
 
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS rig_profiles (
-		id              INTEGER PRIMARY KEY AUTOINCREMENT,
-		name            TEXT    NOT NULL,
-		rig_model       INTEGER NOT NULL DEFAULT 1,
-		serial_port     TEXT    NOT NULL DEFAULT '',
-		baud_rate       INTEGER NOT NULL DEFAULT 0,
-		stop_bits       INTEGER NOT NULL DEFAULT 0,
-		capture_device  INTEGER NOT NULL DEFAULT -1,
-		playback_device INTEGER NOT NULL DEFAULT -1,
-		sample_rate     INTEGER NOT NULL DEFAULT 48000,
-		funcs           TEXT    NOT NULL DEFAULT '[]',
-		levels          TEXT    NOT NULL DEFAULT '[]',
-		is_active       INTEGER NOT NULL DEFAULT 0,
-		created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-		updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		name       TEXT    NOT NULL,
+		data       TEXT    NOT NULL DEFAULT '{}',
+		is_active  INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("rigprofile: create table: %w", err)
-	}
-
-	// Migration: add new columns if upgrading from old schema
-	for _, col := range []string{
-		"rig_model       INTEGER NOT NULL DEFAULT 1",
-		"serial_port     TEXT    NOT NULL DEFAULT ''",
-		"baud_rate       INTEGER NOT NULL DEFAULT 0",
-		"stop_bits       INTEGER NOT NULL DEFAULT 0",
-		"capture_device  INTEGER NOT NULL DEFAULT -1",
-		"playback_device INTEGER NOT NULL DEFAULT -1",
-		"sample_rate     INTEGER NOT NULL DEFAULT 48000",
-	} {
-		db.Exec("ALTER TABLE rig_profiles ADD COLUMN " + col)
 	}
 
 	return &Store{db: db}, nil
@@ -88,28 +74,24 @@ type scanner interface {
 
 func scanProfile(sc scanner) (*Profile, error) {
 	var p Profile
-	var funcsJSON, levelsJSON string
+	var dataJSON string
 	var isActive int
-	err := sc.Scan(&p.ID, &p.Name,
-		&p.RigModel, &p.SerialPort, &p.BaudRate, &p.StopBits,
-		&p.CaptureDevice, &p.PlaybackDevice, &p.SampleRate,
-		&funcsJSON, &levelsJSON, &isActive, &p.CreatedAt, &p.UpdatedAt)
+	err := sc.Scan(&p.ID, &p.Name, &dataJSON, &isActive, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
-	json.Unmarshal([]byte(funcsJSON), &p.Funcs)
-	json.Unmarshal([]byte(levelsJSON), &p.Levels)
-	if p.Funcs == nil {
-		p.Funcs = []string{}
+	json.Unmarshal([]byte(dataJSON), &p.Data)
+	if p.Data.Funcs == nil {
+		p.Data.Funcs = []string{}
 	}
-	if p.Levels == nil {
-		p.Levels = []string{}
+	if p.Data.Levels == nil {
+		p.Data.Levels = []string{}
 	}
 	p.IsActive = isActive != 0
 	return &p, nil
 }
 
-const selectCols = "id, name, rig_model, serial_port, baud_rate, stop_bits, capture_device, playback_device, sample_rate, funcs, levels, is_active, created_at, updated_at"
+const selectCols = "id, name, data, is_active, created_at, updated_at"
 
 func (s *Store) List() ([]Profile, error) {
 	rows, err := s.db.Query("SELECT " + selectCols + " FROM rig_profiles ORDER BY id")
@@ -147,14 +129,11 @@ func (s *Store) GetActive() (*Profile, error) {
 }
 
 func (s *Store) Add(p *Profile) (int64, error) {
-	funcsJSON, _ := json.Marshal(p.Funcs)
-	levelsJSON, _ := json.Marshal(p.Levels)
+	dataJSON, _ := json.Marshal(p.Data)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.Exec(
-		`INSERT INTO rig_profiles (name, rig_model, serial_port, baud_rate, stop_bits, capture_device, playback_device, sample_rate, funcs, levels, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.Name, p.RigModel, p.SerialPort, p.BaudRate, p.StopBits, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
-		string(funcsJSON), string(levelsJSON), now, now,
+		`INSERT INTO rig_profiles (name, data, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+		p.Name, string(dataJSON), now, now,
 	)
 	if err != nil {
 		return 0, err
@@ -163,13 +142,11 @@ func (s *Store) Add(p *Profile) (int64, error) {
 }
 
 func (s *Store) Update(p *Profile) error {
-	funcsJSON, _ := json.Marshal(p.Funcs)
-	levelsJSON, _ := json.Marshal(p.Levels)
+	dataJSON, _ := json.Marshal(p.Data)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.Exec(
-		`UPDATE rig_profiles SET name = ?, rig_model = ?, serial_port = ?, baud_rate = ?, stop_bits = ?, capture_device = ?, playback_device = ?, sample_rate = ?, funcs = ?, levels = ?, updated_at = ? WHERE id = ?`,
-		p.Name, p.RigModel, p.SerialPort, p.BaudRate, p.StopBits, p.CaptureDevice, p.PlaybackDevice, p.SampleRate,
-		string(funcsJSON), string(levelsJSON), now, p.ID,
+		`UPDATE rig_profiles SET name = ?, data = ?, updated_at = ? WHERE id = ?`,
+		p.Name, string(dataJSON), now, p.ID,
 	)
 	if err != nil {
 		return err

@@ -150,8 +150,8 @@ func (s *server) applyProfile(p *rigprofile.Profile) {
 
 	s.activeProfileID = p.ID
 
-	funcSet := make(map[string]bool, len(p.Funcs))
-	for _, name := range p.Funcs {
+	funcSet := make(map[string]bool, len(p.Data.Funcs))
+	for _, name := range p.Data.Funcs {
 		funcSet[name] = true
 	}
 	s.funcs = nil
@@ -161,8 +161,8 @@ func (s *server) applyProfile(p *rigprofile.Profile) {
 		}
 	}
 
-	levelSet := make(map[string]bool, len(p.Levels))
-	for _, name := range p.Levels {
+	levelSet := make(map[string]bool, len(p.Data.Levels))
+	for _, name := range p.Data.Levels {
 		levelSet[name] = true
 	}
 	s.levels = nil
@@ -206,10 +206,10 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 	oldStop := s.currentStopBits
 	s.rigMu.RUnlock()
 
-	needReconnect := uint32(p.RigModel) != oldModel || p.SerialPort != oldPort || p.BaudRate != oldBaud || p.StopBits != oldStop
+	needReconnect := uint32(p.Data.RigModel) != oldModel || p.Data.SerialPort != oldPort || p.Data.BaudRate != oldBaud || p.Data.StopBits != oldStop
 
 	if needReconnect {
-		if err := s.reconnectRig(uint32(p.RigModel), p.SerialPort, p.BaudRate, p.StopBits); err != nil {
+		if err := s.reconnectRig(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits); err != nil {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
 		}
 	}
@@ -220,14 +220,14 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 
 	// Update audio config
 	s.audioMu.Lock()
-	audioChanged := s.captureIdx != p.CaptureDevice || s.playbackIdx != p.PlaybackDevice || s.sampleRate != uint32(p.SampleRate)
+	audioChanged := s.captureIdx != p.Data.CaptureDevice || s.playbackIdx != p.Data.PlaybackDevice || s.sampleRate != uint32(p.Data.SampleRate)
 	if audioChanged {
 		s.stopAllAudioSessions()
 	}
-	s.captureIdx = p.CaptureDevice
-	s.playbackIdx = p.PlaybackDevice
-	if p.SampleRate > 0 {
-		s.sampleRate = uint32(p.SampleRate)
+	s.captureIdx = p.Data.CaptureDevice
+	s.playbackIdx = p.Data.PlaybackDevice
+	if p.Data.SampleRate > 0 {
+		s.sampleRate = uint32(p.Data.SampleRate)
 	}
 	s.audioMu.Unlock()
 

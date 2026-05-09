@@ -9,13 +9,28 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Settings holds global application settings stored as a JSON blob.
+// New fields get their zero-value default automatically when
+// deserializing older rows — no DB migration needed.
 type Settings struct {
-	RigModel       int    `json:"rig_model"`
-	SerialPort     string `json:"serial_port"`
-	CaptureDevice  int    `json:"capture_device"`
-	PlaybackDevice int    `json:"playback_device"`
-	SampleRate     int    `json:"sample_rate"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
+	RigctldEnabled bool   `json:"rigctld_enabled"`
+	RigctldAddr    string `json:"rigctld_addr"`
+	StunURL        string `json:"stun_url"`
+	TurnURL        string `json:"turn_url"`
+	TurnUser       string `json:"turn_user"`
+	TurnPass       string `json:"turn_pass"`
+	QuickPollMs    int    `json:"quick_poll_ms"`
+	SlowPollMs     int    `json:"slow_poll_ms"`
+}
+
+func Defaults() Settings {
+	return Settings{
+		RigctldEnabled: true,
+		RigctldAddr:    ":4532",
+		StunURL:     "stun:stun.cloudflare.com:3478",
+		QuickPollMs: 1000,
+		SlowPollMs:  5000,
+	}
 }
 
 type Store struct {
@@ -28,22 +43,18 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 
+	// Drop legacy column-based app_settings table if it exists
+	db.Exec(`DROP TABLE IF EXISTS app_settings`)
+
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
-		id              INTEGER PRIMARY KEY CHECK (id = 1),
-		rig_model       INTEGER NOT NULL DEFAULT 1,
-		serial_port     TEXT    NOT NULL DEFAULT '',
-		capture_device  INTEGER NOT NULL DEFAULT -1,
-		playback_device INTEGER NOT NULL DEFAULT -1,
-		sample_rate     INTEGER NOT NULL DEFAULT 48000,
-		updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+		id         INTEGER PRIMARY KEY CHECK (id = 1),
+		data       TEXT     NOT NULL DEFAULT '{}',
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-
-	// Migration: add sample_rate column if missing
-	db.Exec(`ALTER TABLE app_settings ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 48000`)
 
 	return &Store{db: db}, nil
 }
@@ -52,80 +63,64 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) Get() (*Settings, error) {
-	var st Settings
-	err := s.db.QueryRow(
-		"SELECT rig_model, serial_port, capture_device, playback_device, sample_rate, updated_at FROM app_settings WHERE id = 1",
-	).Scan(&st.RigModel, &st.SerialPort, &st.CaptureDevice, &st.PlaybackDevice, &st.SampleRate, &st.UpdatedAt)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+func (s *Store) Get() Settings {
+	var raw string
+	err := s.db.QueryRow("SELECT data FROM app_settings WHERE id = 1").Scan(&raw)
 	if err != nil {
-		return nil, err
+		return Defaults()
 	}
-	return &st, nil
+	st := Defaults()
+	json.Unmarshal([]byte(raw), &st)
+	return st
 }
 
 func (s *Store) Set(st Settings) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.Exec(`INSERT INTO app_settings (id, rig_model, serial_port, capture_device, playback_device, sample_rate, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			rig_model = excluded.rig_model,
-			serial_port = excluded.serial_port,
-			capture_device = excluded.capture_device,
-			playback_device = excluded.playback_device,
-			sample_rate = excluded.sample_rate,
-			updated_at = excluded.updated_at`,
-		st.RigModel, st.SerialPort, st.CaptureDevice, st.PlaybackDevice, st.SampleRate, now,
+	_, err = s.db.Exec(`INSERT INTO app_settings (id, data, updated_at)
+		VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		string(data), now,
 	)
 	return err
 }
 
-func jsonError(w http.ResponseWriter, msg string, code int) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
-
-func jsonOK(w http.ResponseWriter, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
-}
-
-// RegisterRoutes registers GET /api/settings and POST /api/settings.
-// onSave is called after a successful save with the new settings.
+// RegisterRoutes registers GET/POST /api/settings.
 func (s *Store) RegisterRoutes(mux *http.ServeMux, onSave func(Settings)) {
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			st, err := s.Get()
-			if err != nil {
-				jsonError(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if st == nil {
-				st = &Settings{RigModel: 1, CaptureDevice: -1, PlaybackDevice: -1, SampleRate: 48000}
-			}
-			jsonOK(w, st)
+			st := s.Get()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(st)
 
 		case http.MethodPost:
 			var st Settings
 			if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
-				jsonError(w, "invalid JSON", http.StatusBadRequest)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON"})
 				return
 			}
 			if err := s.Set(st); err != nil {
-				jsonError(w, err.Error(), http.StatusInternalServerError)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
 			if onSave != nil {
 				onSave(st)
 			}
-			jsonOK(w, map[string]string{"message": "Settings saved"})
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]string{"message": "Settings saved"})
 
 		default:
-			jsonError(w, "method not allowed", http.StatusMethodNotAllowed)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"error": "method not allowed"})
 		}
 	})
 }
