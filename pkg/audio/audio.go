@@ -8,10 +8,23 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/gen2brain/malgo"
 )
+
+// CaptureStats holds capture-side health counters.
+type CaptureStats struct {
+	DroppedFrames uint64 `json:"droppedFrames"`
+}
+
+// PlayerStats holds playback-side health counters.
+type PlayerStats struct {
+	Underruns uint64 `json:"underruns"`
+	Overflows uint64 `json:"overflows"`
+	BufferMs  float64 `json:"bufferMs"`
+}
 
 const (
 	Channels      = 1
@@ -148,6 +161,8 @@ type AudioCapture struct {
 	mu      sync.Mutex
 	buf     []byte // accumulation buffer
 	frameCh chan []int16
+
+	droppedFrames atomic.Uint64
 }
 
 // NewAudioCapture creates a new microphone capture instance.
@@ -222,6 +237,7 @@ func (ac *AudioCapture) onCaptureData(_, pInputSamples []byte, framecount uint32
 		select {
 		case ac.frameCh <- pcm:
 		default:
+			ac.droppedFrames.Add(1)
 		}
 	}
 }
@@ -243,6 +259,13 @@ func (ac *AudioCapture) Frames() <-chan []int16 {
 	return ac.frameCh
 }
 
+// Stats returns a snapshot of capture health counters.
+func (ac *AudioCapture) Stats() CaptureStats {
+	return CaptureStats{
+		DroppedFrames: ac.droppedFrames.Load(),
+	}
+}
+
 // Close releases all resources.
 func (ac *AudioCapture) Close() {
 	ac.device.Uninit()
@@ -259,6 +282,9 @@ type AudioPlayer struct {
 
 	mu  sync.Mutex
 	buf []byte
+
+	underruns atomic.Uint64
+	overflows atomic.Uint64
 }
 
 // NewAudioPlayer creates a new speaker playback instance.
@@ -327,6 +353,7 @@ func (ap *AudioPlayer) onPlaybackData(pOutputSample, _ []byte, framecount uint32
 			pOutputSample[i] = 0
 		}
 		ap.buf = ap.buf[:0]
+		ap.underruns.Add(1)
 	}
 }
 
@@ -360,6 +387,7 @@ func (ap *AudioPlayer) WritePCM(pcm []int16) {
 		} else {
 			ap.buf = ap.buf[excess:]
 		}
+		ap.overflows.Add(1)
 	}
 	ap.buf = append(ap.buf, raw...)
 }
@@ -369,4 +397,17 @@ func (ap *AudioPlayer) Close() {
 	ap.device.Uninit()
 	ap.ctx.Uninit()
 	ap.ctx.Free()
+}
+
+// Stats returns a snapshot of playback health counters.
+func (ap *AudioPlayer) Stats() PlayerStats {
+	ap.mu.Lock()
+	bufBytes := len(ap.buf)
+	ap.mu.Unlock()
+	bufMs := float64(bufBytes) / float64(ap.sampleRate*Channels*2) * 1000
+	return PlayerStats{
+		Underruns: ap.underruns.Load(),
+		Overflows: ap.overflows.Load(),
+		BufferMs:  bufMs,
+	}
 }

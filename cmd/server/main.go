@@ -179,6 +179,7 @@ func main() {
 	http.HandleFunc("/audio/offer", srv.handleAudioOffer)
 	http.HandleFunc("/audio/disconnect", srv.handleAudioDisconnect)
 	http.HandleFunc("/audio/ws", srv.handleAudioWS)
+	http.HandleFunc("/audio/stats", srv.handleAudioStats)
 
 	// HTTP routes — mic EQ profiles
 	eqStore, err := eqstore.Open(*dbPath)

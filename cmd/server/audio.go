@@ -94,6 +94,27 @@ func (s *server) handleAudioDisconnect(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"disconnected"}`))
 }
 
+func (s *server) handleAudioStats(w http.ResponseWriter, r *http.Request) {
+	s.audioMu.Lock()
+	session := s.webrtcSession
+	s.audioMu.Unlock()
+
+	if session == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"active":false}`))
+		return
+	}
+
+	stats := session.Stats()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"active":  true,
+		"capture": stats.Capture,
+		"player":  stats.Player,
+	})
+}
+
 func (s *server) handleAudioWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := audio.WSUpgrader.Upgrade(w, r, nil)
 	if err != nil {

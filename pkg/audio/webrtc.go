@@ -242,3 +242,17 @@ func (s *WebRTCSession) Stop() {
 		log.Println("[WebRTC] Session stopped")
 	})
 }
+
+// SessionStats holds a combined snapshot of WebRTC session health.
+type SessionStats struct {
+	Capture CaptureStats `json:"capture"`
+	Player  PlayerStats  `json:"player"`
+}
+
+// Stats returns a snapshot of the session's health counters.
+func (s *WebRTCSession) Stats() SessionStats {
+	return SessionStats{
+		Capture: s.capture.Stats(),
+		Player:  s.player.Stats(),
+	}
+}
