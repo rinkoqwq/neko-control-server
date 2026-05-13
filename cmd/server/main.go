@@ -92,6 +92,7 @@ func main() {
 		playbackIdx:     -1,
 		sampleRate:      48000,
 		iceServers:      iceServers,
+		cloudlog:        newCloudlogSync(),
 	}
 
 	// Load active profile and connect rig (if any)
@@ -125,6 +126,7 @@ func main() {
 		}
 		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
 		srv.applyProfile(activeProfile)
+		srv.cloudlog.setRadioName(rigModelName(uint32(activeProfile.Data.RigModel)))
 	} else if *model > 0 {
 		// CLI fallback: no active profile but -model was specified
 		log.Printf("[CLI] Using fallback flags: model=%d port=%q capture=%d playback=%d", *model, *port, *captureIdx, *playbackIdx)
@@ -148,6 +150,7 @@ func main() {
 		}
 		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
 		srv.applyProfile(nil)
+		srv.cloudlog.setRadioName(rigModelName(uint32(*model)))
 	} else {
 		log.Println("[Profile] No active profile — starting disconnected")
 	}
@@ -195,7 +198,9 @@ func main() {
 		log.Fatalf("Failed to open settings database: %v", err)
 	}
 	defer appSettings.Close()
-	appSettings.RegisterRoutes(http.DefaultServeMux, nil)
+	appSettings.RegisterRoutes(http.DefaultServeMux, func(s settingstore.Settings) {
+		srv.cloudlog.updateSettings(s)
+	})
 
 	// HTTP routes — rig profiles
 	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {
@@ -209,6 +214,11 @@ func main() {
 
 	// HTTP routes — raw command
 	http.HandleFunc("/api/rig/send-command", srv.handleSendCommand)
+
+	// HTTP routes — Cloudlog sync
+	srv.cloudlog.updateSettings(appSettings.Get())
+	http.HandleFunc("/api/cloudlog/test", srv.handleCloudlogTest)
+	http.HandleFunc("/api/cloudlog/stations", srv.handleCloudlogStations)
 
 	log.Printf("Database: %s", *dbPath)
 

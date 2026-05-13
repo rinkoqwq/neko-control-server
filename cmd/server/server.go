@@ -92,6 +92,9 @@ type server struct {
 	audioMu        sync.Mutex
 	webrtcSession  *audio.WebRTCSession
 	wsAudioSession *audio.WSSession
+
+	// Cloudlog radio data sync
+	cloudlog *cloudlogSync
 }
 
 // capsFromRig reads the rig's capabilities bitmasks and returns the
@@ -196,6 +199,7 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 		s.sampleRate = 48000
 		s.audioMu.Unlock()
 
+		s.cloudlog.setRadioName("")
 		s.broadcastCaps()
 		return
 	}
@@ -215,6 +219,8 @@ func (s *server) applyFullProfile(p *rigprofile.Profile) {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
 		}
 	}
+
+	s.cloudlog.setRadioName(rigModelName(uint32(p.Data.RigModel)))
 
 	s.rigMu.Lock()
 	s.applyProfile(p)
@@ -280,6 +286,15 @@ func (s *server) reconnectRig(model uint32, port string, baudRate, stopBits int)
 	}
 	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, rig.GetInfo())
 	return nil
+}
+
+func rigModelName(model uint32) string {
+	for _, r := range hamlib.ListRigs() {
+		if uint32(r.Model) == model {
+			return r.ModelName
+		}
+	}
+	return ""
 }
 
 func (s *server) handleSendCommand(w http.ResponseWriter, r *http.Request) {

@@ -21,6 +21,11 @@ type Settings struct {
 	TurnPass       string `json:"turn_pass"`
 	QuickPollMs    int    `json:"quick_poll_ms"`
 	SlowPollMs     int    `json:"slow_poll_ms"`
+
+	CloudlogEnabled   bool   `json:"cloudlog_enabled"`
+	CloudlogURL       string `json:"cloudlog_url"`
+	CloudlogAPIKey    string `json:"cloudlog_api_key"`
+	CloudlogStationID string `json:"cloudlog_station_id"`
 }
 
 func Defaults() Settings {
@@ -42,9 +47,6 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	// Drop legacy column-based app_settings table if it exists
-	db.Exec(`DROP TABLE IF EXISTS app_settings`)
 
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
 		id         INTEGER PRIMARY KEY CHECK (id = 1),

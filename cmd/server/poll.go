@@ -18,8 +18,11 @@ func (s *server) pollQuick() {
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
+	var currentFreq float64
+
 	// Frequency
 	if freq, err := s.rig.GetFreq(vfo); err == nil {
+		currentFreq = freq
 		items = append(items, map[string]interface{}{
 			"param": "frequency",
 			"value": freq,
@@ -67,6 +70,10 @@ func (s *server) pollQuick() {
 	if len(items) > 0 {
 		s.hub.broadcast(outMsg{Type: "update", Data: items})
 	}
+
+	if currentFreq > 0 {
+		s.cloudlog.sync(uint64(currentFreq), "")
+	}
 }
 
 // pollFull reads all rig state (mode, VFO, functions, controllable levels)
@@ -85,8 +92,12 @@ func (s *server) pollFull() {
 	var items []interface{}
 	vfo := uint32(hamlib.VFOCurrent)
 
+	var currentFreq float64
+	var currentMode string
+
 	// Frequency (include in full poll too so first connect gets everything)
 	if freq, err := s.rig.GetFreq(vfo); err == nil {
+		currentFreq = freq
 		items = append(items, map[string]interface{}{
 			"param": "frequency",
 			"value": freq,
@@ -95,9 +106,10 @@ func (s *server) pollFull() {
 
 	// Mode
 	if mode, _, err := s.rig.GetMode(vfo); err == nil {
+		currentMode = hamlib.ModeName(mode)
 		items = append(items, map[string]interface{}{
 			"param": "mode",
-			"mode":  hamlib.ModeName(mode),
+			"mode":  currentMode,
 		})
 	}
 
@@ -160,4 +172,6 @@ func (s *server) pollFull() {
 	if len(items) > 0 {
 		s.hub.broadcast(outMsg{Type: "update", Data: items})
 	}
+
+	s.cloudlog.sync(uint64(currentFreq), currentMode)
 }
