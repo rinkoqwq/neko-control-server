@@ -11,9 +11,32 @@ on:
 env:
   HAMLIB_VERSION: "4.7.1"
   GO_VERSION: "1.25.0"
+  NODE_VERSION: "22"
+  FRONTEND_REPO: "rinkoqwq/neko-control-client"
 
 jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    name: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FRONTEND_REPO }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci && npx ng build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist/neko-control/browser/
+
   build:
+    needs: frontend
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +71,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend
 
       # ── Linux: build hamlib from source + install ALSA headers ──
       - name: Install dependencies (Linux)
@@ -126,12 +154,30 @@ jobs:
           export CGO_LDFLAGS="-L/ucrt64/lib -lhamlib -lopus -lopusfile -logg -lws2_32 -liphlpapi -static"
           go build -ldflags="-s -w" -o ${{ matrix.artifact }}.exe ./cmd/server/
 
+      # ── Package server + frontend ──
+      - name: Package (Unix)
+        if: matrix.goos != 'windows'
+        run: |
+          mkdir -p dist/frontend
+          cp ${{ matrix.artifact }} dist/
+          cp -r frontend/* dist/frontend/
+          tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
+
+      - name: Package (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/frontend
+          Copy-Item "${{ matrix.artifact }}.exe" dist/
+          Copy-Item -Recurse frontend/* dist/frontend/
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.artifact }}.zip"
+
       # ── Upload artifact ──
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}${{ matrix.goos == 'windows' && '.exe' || '' }}
+          path: ${{ matrix.artifact }}${{ matrix.goos == 'windows' && '.zip' || '.tar.gz' }}
 
   # ── Create GitHub release on tag push ──
   release:

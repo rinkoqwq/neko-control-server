@@ -32,7 +32,7 @@ func main() {
 	quickMs := flag.Int("quick-poll", 1000, "Fast polling interval in ms (freq, PTT, S-meter)")
 	slowMs := flag.Int("slow-poll", 5000, "Slow polling interval in ms (mode, VFO, funcs, levels)")
 	debug := flag.Int("debug", hamlib.DebugNone, "Hamlib debug level (0-5)")
-	staticDir := flag.String("static", "../client/dist/neko-control/browser", "Path to static web files")
+	staticDir := flag.String("static", "./frontend", "Path to static web files")
 	listDevices := flag.Bool("list-devices", false, "List available audio devices and exit")
 	stunURL := flag.String("stun", "stun:stun.cloudflare.com:3478", "STUN server URL")
 	turnURL := flag.String("turn-url", "", "TURN server URL (e.g. turn:example.com:3478)")
