@@ -16,12 +16,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/pion/webrtc/v4"
 
 	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eqstore"
+	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
 	"go-rig-control/pkg/rigprofile"
 	"go-rig-control/pkg/settingstore"
@@ -78,167 +78,157 @@ func main() {
 		log.Printf("ICE server: %v", s.URLs)
 	}
 
-	// Open rig profile store
+	// -----------------------------------------------------------------------
+	// Storage layer
+	// -----------------------------------------------------------------------
+
 	rigProfileStore, err := rigprofile.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("Failed to open rig profile database: %v", err)
 	}
 	defer rigProfileStore.Close()
 
-	srv := &server{
-		hub:             newHub(),
-		rigProfileStore: rigProfileStore,
-		captureIdx:      -1,
-		playbackIdx:     -1,
-		sampleRate:      48000,
-		iceServers:      iceServers,
-		cloudlog:        newCloudlogSync(),
-	}
-
-	// Load active profile and connect rig (if any)
-	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
-		log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q baud=%d stop=%d",
-			activeProfile.ID, activeProfile.Name, activeProfile.Data.RigModel, activeProfile.Data.SerialPort,
-			activeProfile.Data.BaudRate, activeProfile.Data.StopBits)
-		srv.captureIdx = activeProfile.Data.CaptureDevice
-		srv.playbackIdx = activeProfile.Data.PlaybackDevice
-		if activeProfile.Data.SampleRate > 0 {
-			srv.sampleRate = uint32(activeProfile.Data.SampleRate)
-		}
-
-		srv.currentModel = uint32(activeProfile.Data.RigModel)
-		srv.currentPort = activeProfile.Data.SerialPort
-		srv.currentBaudRate = activeProfile.Data.BaudRate
-		srv.currentStopBits = activeProfile.Data.StopBits
-
-		var rig *hamlib.Rig
-		if activeProfile.Data.SerialPort != "" {
-			rig, err = hamlib.OpenWithPort(uint32(activeProfile.Data.RigModel), activeProfile.Data.SerialPort, activeProfile.Data.BaudRate, activeProfile.Data.StopBits)
-		} else {
-			rig, err = hamlib.Open(uint32(activeProfile.Data.RigModel))
-		}
-		if err != nil {
-			log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
-		} else {
-			srv.rig = rig
-			defer rig.Close()
-			log.Printf("Rig opened: model=%d port=%q info=%q", activeProfile.Data.RigModel, activeProfile.Data.SerialPort, rig.GetInfo())
-		}
-		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
-		srv.applyProfile(activeProfile)
-		srv.cloudlog.setRadioName(rigModelName(uint32(activeProfile.Data.RigModel)))
-	} else if *model > 0 {
-		// CLI fallback: no active profile but -model was specified
-		log.Printf("[CLI] Using fallback flags: model=%d port=%q capture=%d playback=%d", *model, *port, *captureIdx, *playbackIdx)
-		srv.captureIdx = *captureIdx
-		srv.playbackIdx = *playbackIdx
-		srv.currentModel = uint32(*model)
-		srv.currentPort = *port
-
-		var rig *hamlib.Rig
-		if *port != "" {
-			rig, err = hamlib.OpenWithPort(uint32(*model), *port, 0, 0)
-		} else {
-			rig, err = hamlib.Open(uint32(*model))
-		}
-		if err != nil {
-			log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
-		} else {
-			srv.rig = rig
-			defer rig.Close()
-			log.Printf("Rig opened: model=%d port=%q info=%q", *model, *port, rig.GetInfo())
-		}
-		srv.allFuncCaps, srv.allLevelCaps = capsFromRig(srv.rig)
-		srv.applyProfile(nil)
-		srv.cloudlog.setRadioName(rigModelName(uint32(*model)))
-	} else {
-		log.Println("[Profile] No active profile — starting disconnected")
-	}
-	log.Printf("Audio config: capture=%d, playback=%d, sampleRate=%d", srv.captureIdx, srv.playbackIdx, srv.sampleRate)
-
-	// Fast polling: freq, PTT, S-meter, TX meters
-	go func() {
-		ticker := time.NewTicker(time.Duration(*quickMs) * time.Millisecond)
-		defer ticker.Stop()
-		for range ticker.C {
-			srv.pollQuick()
-		}
-	}()
-
-	// Slow polling: mode, VFO, functions, controllable levels
-	go func() {
-		ticker := time.NewTicker(time.Duration(*slowMs) * time.Millisecond)
-		defer ticker.Stop()
-		for range ticker.C {
-			srv.pollFull()
-		}
-	}()
-
-	// HTTP routes — rig control
-	http.HandleFunc("/rig", srv.handleWS)
-
-	// HTTP routes — audio passthrough
-	http.HandleFunc("/audio/config", srv.handleAudioConfig)
-	http.HandleFunc("/audio/offer", srv.handleAudioOffer)
-	http.HandleFunc("/audio/disconnect", srv.handleAudioDisconnect)
-	http.HandleFunc("/audio/ws", srv.handleAudioWS)
-	http.HandleFunc("/audio/stats", srv.handleAudioStats)
-
-	// HTTP routes — mic EQ profiles
 	eqStore, err := eqstore.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("Failed to open EQ database: %v", err)
 	}
 	defer eqStore.Close()
-	eqStore.RegisterRoutes(http.DefaultServeMux)
 
-	// HTTP routes — app settings
 	appSettings, err := settingstore.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("Failed to open settings database: %v", err)
 	}
 	defer appSettings.Close()
-	appSettings.RegisterRoutes(http.DefaultServeMux, func(s settingstore.Settings) {
-		srv.cloudlog.updateSettings(s)
-	})
 
-	// HTTP routes — rig profiles
-	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {
-		srv.applyFullProfile(p)
-	})
+	// -----------------------------------------------------------------------
+	// Event bus — the backbone connecting all services
+	// -----------------------------------------------------------------------
 
-	// HTTP routes — device enumeration
-	http.HandleFunc("/api/devices/rigs", srv.handleDevicesRigs)
-	http.HandleFunc("/api/devices/audio", srv.handleDevicesAudio)
-	http.HandleFunc("/api/devices/serial", srv.handleDevicesSerial)
+	bus := eventbus.New()
 
-	// HTTP routes — raw command
-	http.HandleFunc("/api/rig/send-command", srv.handleSendCommand)
+	// -----------------------------------------------------------------------
+	// Services
+	// -----------------------------------------------------------------------
 
-	// HTTP routes — Cloudlog sync
-	srv.cloudlog.updateSettings(appSettings.Get())
-	http.HandleFunc("/api/cloudlog/test", srv.handleCloudlogTest)
-	http.HandleFunc("/api/cloudlog/stations", srv.handleCloudlogStations)
+	rigSvc := NewRigService(bus, rigProfileStore)
+	defer rigSvc.Close()
+
+	pollSvc := NewPollService(bus, rigSvc)
+	hubSvc := NewHubService(bus, rigSvc, pollSvc)
+
+	audioSvc := NewAudioService(bus, iceServers)
+	cloudlogSvc := NewCloudlogService(bus)
+	rigctldSvc := NewRigctldService(rigSvc)
+
+	// -----------------------------------------------------------------------
+	// Load initial state
+	// -----------------------------------------------------------------------
+
+	// Initialize cloudlog with saved settings
+	cloudlogSvc.UpdateSettings(appSettings.Get())
+
+	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
+		rigSvc.LoadProfile(activeProfile)
+		sampleRate := uint32(activeProfile.Data.SampleRate)
+		if sampleRate == 0 {
+			sampleRate = 48000
+		}
+		audioSvc.SetInitialConfig(activeProfile.Data.CaptureDevice, activeProfile.Data.PlaybackDevice, sampleRate)
+		cloudlogSvc.setRadioName(rigModelName(uint32(activeProfile.Data.RigModel)))
+	} else if *model > 0 {
+		rigSvc.LoadFallback(uint32(*model), *port, 0, 0)
+		audioSvc.SetInitialConfig(*captureIdx, *playbackIdx, 48000)
+		cloudlogSvc.setRadioName(rigModelName(uint32(*model)))
+	} else {
+		log.Println("[Profile] No active profile — starting disconnected")
+	}
 
 	log.Printf("Database: %s", *dbPath)
 
+	// -----------------------------------------------------------------------
+	// Start pollers
+	// -----------------------------------------------------------------------
+
+	pollSvc.Start(*quickMs, *slowMs)
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — rig control (WebSocket)
+	// -----------------------------------------------------------------------
+
+	http.HandleFunc("/rig", hubSvc.HandleWS)
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — audio
+	// -----------------------------------------------------------------------
+
+	http.HandleFunc("/audio/config", audioSvc.HandleConfig)
+	http.HandleFunc("/audio/offer", audioSvc.HandleOffer)
+	http.HandleFunc("/audio/disconnect", audioSvc.HandleDisconnect)
+	http.HandleFunc("/audio/ws", audioSvc.HandleWS)
+	http.HandleFunc("/audio/stats", audioSvc.HandleStats)
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — EQ profiles (self-contained)
+	// -----------------------------------------------------------------------
+
+	eqStore.RegisterRoutes(http.DefaultServeMux)
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — app settings (callback publishes event)
+	// -----------------------------------------------------------------------
+
+	appSettings.RegisterRoutes(http.DefaultServeMux, func(s settingstore.Settings) {
+		eventbus.Publish(bus, eventbus.SettingsChanged{Settings: s})
+	})
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — rig profiles (callback applies profile via RigService)
+	// -----------------------------------------------------------------------
+
+	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {
+		rigSvc.ApplyFullProfile(p)
+	})
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — device enumeration (stateless)
+	// -----------------------------------------------------------------------
+
+	http.HandleFunc("/api/devices/rigs", handleDevicesRigs)
+	http.HandleFunc("/api/devices/audio", handleDevicesAudio)
+	http.HandleFunc("/api/devices/serial", handleDevicesSerial)
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — raw command + cloudlog
+	// -----------------------------------------------------------------------
+
+	http.HandleFunc("/api/rig/send-command", rigSvc.HandleSendCommand)
+	http.HandleFunc("/api/cloudlog/test", cloudlogSvc.HandleTest)
+	http.HandleFunc("/api/cloudlog/stations", cloudlogSvc.HandleStations)
+
+	// -----------------------------------------------------------------------
 	// rigctld-compatible TCP server
+	// -----------------------------------------------------------------------
+
 	if *rigctldAddr != "" {
-		go srv.startRigctld(*rigctldAddr)
+		go rigctldSvc.Start(*rigctldAddr)
 	}
 
+	// -----------------------------------------------------------------------
 	// Static files
+	// -----------------------------------------------------------------------
+
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))
 
+	// -----------------------------------------------------------------------
 	// Graceful shutdown
+	// -----------------------------------------------------------------------
+
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		log.Println("Shutting down...")
-		srv.audioMu.Lock()
-		srv.stopAllAudioSessions()
-		srv.audioMu.Unlock()
+		audioSvc.StopAll()
 		os.Exit(0)
 	}()
 

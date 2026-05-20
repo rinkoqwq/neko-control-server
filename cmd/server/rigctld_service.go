@@ -11,7 +11,19 @@ import (
 	"go-rig-control/pkg/hamlib"
 )
 
-func (s *server) startRigctld(addr string) {
+// RigctldService provides a rigctld-compatible TCP server.
+// All rig access goes through RigService.
+type RigctldService struct {
+	rig *RigService
+}
+
+// NewRigctldService creates the rigctld service.
+func NewRigctldService(rig *RigService) *RigctldService {
+	return &RigctldService{rig: rig}
+}
+
+// Start launches the TCP server (blocking — call from a goroutine).
+func (rs *RigctldService) Start(addr string) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("[rigctld] Failed to listen on %s: %v", addr, err)
@@ -23,11 +35,11 @@ func (s *server) startRigctld(addr string) {
 			log.Printf("[rigctld] Accept error: %v", err)
 			continue
 		}
-		go s.handleRigctldConn(conn)
+		go rs.handleConn(conn)
 	}
 }
 
-func (s *server) handleRigctldConn(conn net.Conn) {
+func (rs *RigctldService) handleConn(conn net.Conn) {
 	defer conn.Close()
 	addr := conn.RemoteAddr().String()
 	log.Printf("[rigctld] Client connected: %s", addr)
@@ -40,7 +52,7 @@ func (s *server) handleRigctldConn(conn net.Conn) {
 			continue
 		}
 
-		resp, quit := s.rigctldDispatch(line)
+		resp, quit := rs.dispatch(line)
 		if resp != "" {
 			conn.Write([]byte(resp))
 		}
@@ -50,10 +62,10 @@ func (s *server) handleRigctldConn(conn net.Conn) {
 	}
 }
 
-// rigctldDispatch parses one protocol line and returns the response text.
+// dispatch parses one protocol line and returns the response text.
 // Short commands: f, F 14074000, M USB 2400, etc.
 // Long commands:  \get_freq, \set_freq 14074000, \dump_state, etc.
-func (s *server) rigctldDispatch(line string) (resp string, quit bool) {
+func (rs *RigctldService) dispatch(line string) (resp string, quit bool) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return "", false
@@ -67,7 +79,7 @@ func (s *server) rigctldDispatch(line string) (resp string, quit bool) {
 		if len(parts) > 1 {
 			args = parts[1]
 		}
-		return s.rigctldExec(cmd, args)
+		return rs.exec(cmd, args)
 	}
 
 	// Short command: first byte is the command letter
@@ -76,68 +88,68 @@ func (s *server) rigctldDispatch(line string) (resp string, quit bool) {
 	if len(line) > 1 {
 		args = strings.TrimSpace(line[1:])
 	}
-	return s.rigctldExec(cmd, args)
+	return rs.exec(cmd, args)
 }
 
-func (s *server) rigctldExec(cmd, args string) (string, bool) {
+func (rs *RigctldService) exec(cmd, args string) (string, bool) {
 	switch cmd {
 	// --- get ---
 	case "f", "\\get_freq":
-		return s.rigctldGetFreq(), false
+		return rs.getFreq(), false
 	case "m", "\\get_mode":
-		return s.rigctldGetMode(), false
+		return rs.getMode(), false
 	case "t", "\\get_ptt":
-		return s.rigctldGetPTT(), false
+		return rs.getPTT(), false
 	case "v", "\\get_vfo":
-		return s.rigctldGetVFO(), false
+		return rs.getVFO(), false
 	case "s", "\\get_split_vfo":
-		return s.rigctldGetSplitVFO(), false
+		return rs.getSplitVFO(), false
 	case "i", "\\get_split_freq":
-		return s.rigctldGetSplitFreq(), false
+		return rs.getSplitFreq(), false
 	case "x", "\\get_split_mode":
-		return s.rigctldGetSplitMode(), false
+		return rs.getSplitMode(), false
 	case "l", "\\get_level":
-		return s.rigctldGetLevel(args), false
+		return rs.getLevel(args), false
 	case "u", "\\get_func":
-		return s.rigctldGetFunc(args), false
+		return rs.getFunc(args), false
 	case "j", "\\get_rit":
-		return s.rigctldGetRIT(), false
+		return rs.getRIT(), false
 	case "z", "\\get_xit":
-		return s.rigctldGetXIT(), false
+		return rs.getXIT(), false
 
 	// --- set ---
 	case "F", "\\set_freq":
-		return s.rigctldSetFreq(args), false
+		return rs.setFreq(args), false
 	case "M", "\\set_mode":
-		return s.rigctldSetMode(args), false
+		return rs.setMode(args), false
 	case "T", "\\set_ptt":
-		return s.rigctldSetPTT(args), false
+		return rs.setPTT(args), false
 	case "V", "\\set_vfo":
-		return s.rigctldSetVFO(args), false
+		return rs.setVFO(args), false
 	case "S", "\\set_split_vfo":
-		return s.rigctldSetSplitVFO(args), false
+		return rs.setSplitVFO(args), false
 	case "I", "\\set_split_freq":
-		return s.rigctldSetSplitFreq(args), false
+		return rs.setSplitFreq(args), false
 	case "X", "\\set_split_mode":
-		return s.rigctldSetSplitMode(args), false
+		return rs.setSplitMode(args), false
 	case "L", "\\set_level":
-		return s.rigctldSetLevel(args), false
+		return rs.setLevel(args), false
 	case "U", "\\set_func":
-		return s.rigctldSetFunc(args), false
+		return rs.setFunc(args), false
 	case "J", "\\set_rit":
-		return s.rigctldSetRIT(args), false
+		return rs.setRIT(args), false
 	case "Z", "\\set_xit":
-		return s.rigctldSetXIT(args), false
+		return rs.setXIT(args), false
 
 	// --- special ---
 	case "w", "\\get_powerstat":
-		return s.rigctldGetPowerStat(), false
+		return rs.getPowerStat(), false
 	case "W", "\\set_powerstat":
 		return rprt(0), false
 	case "_", "\\get_info":
-		return s.rigctldGetInfo(), false
+		return rs.getInfo(), false
 	case "\\dump_state":
-		return s.rigctldDumpState(), false
+		return rs.dumpState(), false
 	case "\\chk_vfo":
 		return "CHKVFO 0\n", false
 	case "q", "Q", "\\quit":
@@ -163,21 +175,16 @@ func errCode(err error) int {
 	return -1
 }
 
-func (s *server) withRig(fn func(rig *hamlib.Rig, vfo uint32) string) string {
-	s.rigMu.RLock()
-	defer s.rigMu.RUnlock()
-	if s.rig == nil {
-		return rprt(-8) // RIG_EPROTO
-	}
-	return fn(s.rig, hamlib.VFOCurrent)
+func (rs *RigctldService) withRig(fn func(rig *hamlib.Rig, vfo uint32) string) string {
+	return rs.rig.WithRigReturning(fn)
 }
 
 // ---------------------------------------------------------------------------
 // get commands — return value(s), one per line; RPRT on error
 // ---------------------------------------------------------------------------
 
-func (s *server) rigctldGetFreq() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getFreq() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		freq, err := rig.GetFreq(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -186,8 +193,8 @@ func (s *server) rigctldGetFreq() string {
 	})
 }
 
-func (s *server) rigctldGetMode() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getMode() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		mode, width, err := rig.GetMode(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -196,8 +203,8 @@ func (s *server) rigctldGetMode() string {
 	})
 }
 
-func (s *server) rigctldGetPTT() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getPTT() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		ptt, err := rig.GetPTT(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -206,8 +213,8 @@ func (s *server) rigctldGetPTT() string {
 	})
 }
 
-func (s *server) rigctldGetVFO() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getVFO() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		v, err := rig.GetVFO()
 		if err != nil {
 			return rprt(errCode(err))
@@ -216,8 +223,8 @@ func (s *server) rigctldGetVFO() string {
 	})
 }
 
-func (s *server) rigctldGetSplitVFO() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getSplitVFO() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		split, txVFO, err := rig.GetSplitVFO(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -226,8 +233,8 @@ func (s *server) rigctldGetSplitVFO() string {
 	})
 }
 
-func (s *server) rigctldGetSplitFreq() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getSplitFreq() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		freq, err := rig.GetSplitFreq(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -236,8 +243,8 @@ func (s *server) rigctldGetSplitFreq() string {
 	})
 }
 
-func (s *server) rigctldGetSplitMode() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getSplitMode() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		mode, width, err := rig.GetSplitMode(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -246,11 +253,11 @@ func (s *server) rigctldGetSplitMode() string {
 	})
 }
 
-func (s *server) rigctldGetLevel(args string) string {
+func (rs *RigctldService) getLevel(args string) string {
 	if args == "" {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		lv := hamlib.ParseLevel(strings.ToUpper(args))
 		if lv == hamlib.LevelNone {
 			return rprt(-1)
@@ -270,11 +277,11 @@ func (s *server) rigctldGetLevel(args string) string {
 	})
 }
 
-func (s *server) rigctldGetFunc(args string) string {
+func (rs *RigctldService) getFunc(args string) string {
 	if args == "" {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		fn := hamlib.ParseFunc(strings.ToUpper(args))
 		if fn == hamlib.FuncNone {
 			return rprt(-1)
@@ -290,8 +297,8 @@ func (s *server) rigctldGetFunc(args string) string {
 	})
 }
 
-func (s *server) rigctldGetRIT() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getRIT() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		rit, err := rig.GetRIT(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -300,8 +307,8 @@ func (s *server) rigctldGetRIT() string {
 	})
 }
 
-func (s *server) rigctldGetXIT() string {
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+func (rs *RigctldService) getXIT() string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		xit, err := rig.GetXIT(vfo)
 		if err != nil {
 			return rprt(errCode(err))
@@ -310,34 +317,27 @@ func (s *server) rigctldGetXIT() string {
 	})
 }
 
-func (s *server) rigctldGetPowerStat() string {
-	s.rigMu.RLock()
-	defer s.rigMu.RUnlock()
-	if s.rig == nil {
+func (rs *RigctldService) getPowerStat() string {
+	if !rs.rig.IsConnected() {
 		return "0\n"
 	}
 	return "1\n"
 }
 
-func (s *server) rigctldGetInfo() string {
-	s.rigMu.RLock()
-	defer s.rigMu.RUnlock()
-	if s.rig == nil {
-		return "No rig\n"
-	}
-	return s.rig.GetInfo() + "\n"
+func (rs *RigctldService) getInfo() string {
+	return rs.rig.GetInfo() + "\n"
 }
 
 // ---------------------------------------------------------------------------
 // set commands — return RPRT <code>
 // ---------------------------------------------------------------------------
 
-func (s *server) rigctldSetFreq(args string) string {
+func (rs *RigctldService) setFreq(args string) string {
 	freq, err := strconv.ParseFloat(strings.TrimSpace(args), 64)
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetFreq(vfo, freq); err != nil {
 			return rprt(errCode(err))
 		}
@@ -345,7 +345,7 @@ func (s *server) rigctldSetFreq(args string) string {
 	})
 }
 
-func (s *server) rigctldSetMode(args string) string {
+func (rs *RigctldService) setMode(args string) string {
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
 		return rprt(-1)
@@ -358,7 +358,7 @@ func (s *server) rigctldSetMode(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetMode(vfo, mode, width); err != nil {
 			return rprt(errCode(err))
 		}
@@ -366,12 +366,12 @@ func (s *server) rigctldSetMode(args string) string {
 	})
 }
 
-func (s *server) rigctldSetPTT(args string) string {
+func (rs *RigctldService) setPTT(args string) string {
 	ptt, err := strconv.Atoi(strings.TrimSpace(args))
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetPTT(vfo, ptt); err != nil {
 			return rprt(errCode(err))
 		}
@@ -379,9 +379,9 @@ func (s *server) rigctldSetPTT(args string) string {
 	})
 }
 
-func (s *server) rigctldSetVFO(args string) string {
+func (rs *RigctldService) setVFO(args string) string {
 	v := hamlib.ParseVFO(strings.ToUpper(strings.TrimSpace(args)))
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetVFO(v); err != nil {
 			return rprt(errCode(err))
 		}
@@ -389,7 +389,7 @@ func (s *server) rigctldSetVFO(args string) string {
 	})
 }
 
-func (s *server) rigctldSetSplitVFO(args string) string {
+func (rs *RigctldService) setSplitVFO(args string) string {
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
 		return rprt(-1)
@@ -399,7 +399,7 @@ func (s *server) rigctldSetSplitVFO(args string) string {
 		return rprt(-1)
 	}
 	txVFO := hamlib.ParseVFO(strings.ToUpper(parts[1]))
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitVFO(vfo, split, txVFO); err != nil {
 			return rprt(errCode(err))
 		}
@@ -407,12 +407,12 @@ func (s *server) rigctldSetSplitVFO(args string) string {
 	})
 }
 
-func (s *server) rigctldSetSplitFreq(args string) string {
+func (rs *RigctldService) setSplitFreq(args string) string {
 	freq, err := strconv.ParseFloat(strings.TrimSpace(args), 64)
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitFreq(vfo, freq); err != nil {
 			return rprt(errCode(err))
 		}
@@ -420,7 +420,7 @@ func (s *server) rigctldSetSplitFreq(args string) string {
 	})
 }
 
-func (s *server) rigctldSetSplitMode(args string) string {
+func (rs *RigctldService) setSplitMode(args string) string {
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
 		return rprt(-1)
@@ -433,7 +433,7 @@ func (s *server) rigctldSetSplitMode(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitMode(vfo, mode, width); err != nil {
 			return rprt(errCode(err))
 		}
@@ -441,7 +441,7 @@ func (s *server) rigctldSetSplitMode(args string) string {
 	})
 }
 
-func (s *server) rigctldSetLevel(args string) string {
+func (rs *RigctldService) setLevel(args string) string {
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
 		return rprt(-1)
@@ -450,7 +450,7 @@ func (s *server) rigctldSetLevel(args string) string {
 	if lv == hamlib.LevelNone {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if hamlib.LevelIsFloat(lv) {
 			val, err := strconv.ParseFloat(parts[1], 32)
 			if err != nil {
@@ -472,7 +472,7 @@ func (s *server) rigctldSetLevel(args string) string {
 	})
 }
 
-func (s *server) rigctldSetFunc(args string) string {
+func (rs *RigctldService) setFunc(args string) string {
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
 		return rprt(-1)
@@ -485,7 +485,7 @@ func (s *server) rigctldSetFunc(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetFunc(vfo, fn, val != 0); err != nil {
 			return rprt(errCode(err))
 		}
@@ -493,12 +493,12 @@ func (s *server) rigctldSetFunc(args string) string {
 	})
 }
 
-func (s *server) rigctldSetRIT(args string) string {
+func (rs *RigctldService) setRIT(args string) string {
 	rit, err := strconv.ParseInt(strings.TrimSpace(args), 10, 64)
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetRIT(vfo, rit); err != nil {
 			return rprt(errCode(err))
 		}
@@ -506,12 +506,12 @@ func (s *server) rigctldSetRIT(args string) string {
 	})
 }
 
-func (s *server) rigctldSetXIT(args string) string {
+func (rs *RigctldService) setXIT(args string) string {
 	xit, err := strconv.ParseInt(strings.TrimSpace(args), 10, 64)
 	if err != nil {
 		return rprt(-1)
 	}
-	return s.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetXIT(vfo, xit); err != nil {
 			return rprt(errCode(err))
 		}
@@ -523,13 +523,13 @@ func (s *server) rigctldSetXIT(args string) string {
 // \dump_state — rig capabilities dump (protocol version 0)
 // ---------------------------------------------------------------------------
 
-func (s *server) rigctldDumpState() string {
-	s.rigMu.RLock()
-	defer s.rigMu.RUnlock()
+func (rs *RigctldService) dumpState() string {
+	rig, unlock := rs.rig.RigLocked()
+	defer unlock()
 
 	var b strings.Builder
 
-	if s.rig == nil {
+	if rig == nil {
 		// Minimal valid dump_state when no rig is connected
 		b.WriteString("0\n0\n0\n")
 		b.WriteString("0 0 0 0 0 0 0\n") // rx end
@@ -542,8 +542,6 @@ func (s *server) rigctldDumpState() string {
 		b.WriteString("0x0\n0x0\n0x0\n0x0\n0x0\n0x0\n") // has_get/set func/level/parm
 		return b.String()
 	}
-
-	rig := s.rig
 
 	// Protocol version
 	b.WriteString("0\n")

@@ -11,10 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/settingstore"
 )
 
-type cloudlogSync struct {
+// CloudlogService handles synchronization with the Cloudlog logging platform.
+// It subscribes to events and never needs to be called directly by other services.
+type CloudlogService struct {
 	mu        sync.Mutex
 	enabled   bool
 	url       string
@@ -30,27 +33,52 @@ type cloudlogSync struct {
 	client *http.Client
 }
 
-func newCloudlogSync() *cloudlogSync {
-	return &cloudlogSync{
+// NewCloudlogService creates the service and subscribes to events.
+func NewCloudlogService(bus *eventbus.Bus) *CloudlogService {
+	cs := &CloudlogService{
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
+
+	// Subscribe: sync freq/mode on rig state updates
+	eventbus.Subscribe(bus, func(e eventbus.RigStateUpdated) {
+		cs.sync(uint64(e.Freq), e.Mode)
+	})
+
+	// Subscribe: update radio name on profile change
+	eventbus.Subscribe(bus, func(e eventbus.ProfileChanged) {
+		if e.Disconnected {
+			cs.setRadioName("")
+		} else {
+			cs.setRadioName(e.RigModelName)
+		}
+	})
+
+	// Subscribe: update settings on settings change
+	eventbus.Subscribe(bus, func(e eventbus.SettingsChanged) {
+		if s, ok := e.Settings.(settingstore.Settings); ok {
+			cs.UpdateSettings(s)
+		}
+	})
+
+	return cs
 }
 
-func (c *cloudlogSync) updateSettings(s settingstore.Settings) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.enabled = s.CloudlogEnabled
-	c.url = strings.TrimRight(s.CloudlogURL, "/")
-	c.apiKey = s.CloudlogAPIKey
-	c.stationID = s.CloudlogStationID
-	c.lastFreq = 0
-	c.lastMode = ""
+// UpdateSettings updates the Cloudlog connection settings.
+func (cs *CloudlogService) UpdateSettings(s settingstore.Settings) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.enabled = s.CloudlogEnabled
+	cs.url = strings.TrimRight(s.CloudlogURL, "/")
+	cs.apiKey = s.CloudlogAPIKey
+	cs.stationID = s.CloudlogStationID
+	cs.lastFreq = 0
+	cs.lastMode = ""
 }
 
-func (c *cloudlogSync) setRadioName(name string) {
-	c.mu.Lock()
-	c.radioName = name
-	c.mu.Unlock()
+func (cs *CloudlogService) setRadioName(name string) {
+	cs.mu.Lock()
+	cs.radioName = name
+	cs.mu.Unlock()
 }
 
 type cloudlogRadioPayload struct {
@@ -63,51 +91,51 @@ type cloudlogRadioPayload struct {
 
 // sync is called after each poll with the latest known freq/mode.
 // It posts to Cloudlog only when state has actually changed.
-func (c *cloudlogSync) sync(freq uint64, mode string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (cs *CloudlogService) sync(freq uint64, mode string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 
 	if freq > 0 {
-		c.currentFreq = freq
+		cs.currentFreq = freq
 	}
 	if mode != "" {
-		c.currentMode = mode
+		cs.currentMode = mode
 	}
 
-	if !c.enabled || c.url == "" || c.apiKey == "" {
+	if !cs.enabled || cs.url == "" || cs.apiKey == "" {
 		return
 	}
-	if c.currentFreq == 0 || c.currentMode == "" {
+	if cs.currentFreq == 0 || cs.currentMode == "" {
 		return
 	}
-	if c.currentFreq == c.lastFreq && c.currentMode == c.lastMode {
+	if cs.currentFreq == cs.lastFreq && cs.currentMode == cs.lastMode {
 		return
 	}
 
-	c.lastFreq = c.currentFreq
-	c.lastMode = c.currentMode
+	cs.lastFreq = cs.currentFreq
+	cs.lastMode = cs.currentMode
 
 	payload := cloudlogRadioPayload{
-		Key:       c.apiKey,
-		Radio:     c.radioName,
-		Frequency: c.currentFreq,
-		Mode:      c.currentMode,
+		Key:       cs.apiKey,
+		Radio:     cs.radioName,
+		Frequency: cs.currentFreq,
+		Mode:      cs.currentMode,
 	}
-	if c.stationID != "" {
-		payload.StationProfileID = c.stationID
+	if cs.stationID != "" {
+		payload.StationProfileID = cs.stationID
 	}
 
-	go c.doPost(c.url+"/index.php/api/radio", payload)
+	go cs.doPost(cs.url+"/index.php/api/radio", payload)
 }
 
-func (c *cloudlogSync) doPost(url string, payload interface{}) {
+func (cs *CloudlogService) doPost(url string, payload interface{}) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("[Cloudlog] marshal error: %v", err)
 		return
 	}
 
-	resp, err := c.client.Post(url, "application/json", bytes.NewReader(data))
+	resp, err := cs.client.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		log.Printf("[Cloudlog] POST error: %v", err)
 		return
@@ -120,7 +148,7 @@ func (c *cloudlogSync) doPost(url string, payload interface{}) {
 	}
 }
 
-func (c *cloudlogSync) testConnection(url, apiKey, stationID string) error {
+func (cs *CloudlogService) testConnection(url, apiKey, stationID string) error {
 	url = strings.TrimRight(url, "/")
 	payload := cloudlogRadioPayload{
 		Key:       apiKey,
@@ -133,7 +161,7 @@ func (c *cloudlogSync) testConnection(url, apiKey, stationID string) error {
 	}
 
 	data, _ := json.Marshal(payload)
-	resp, err := c.client.Post(url+"/index.php/api/radio", "application/json", bytes.NewReader(data))
+	resp, err := cs.client.Post(url+"/index.php/api/radio", "application/json", bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("connection failed: %w", err)
 	}
@@ -154,9 +182,9 @@ type cloudlogStationInfo struct {
 	StationActive      string `json:"station_active"`
 }
 
-func (c *cloudlogSync) getStationInfo(url, apiKey string) ([]cloudlogStationInfo, error) {
+func (cs *CloudlogService) getStationInfo(url, apiKey string) ([]cloudlogStationInfo, error) {
 	url = strings.TrimRight(url, "/") + "/index.php/api/station_info/" + apiKey
-	resp, err := c.client.Get(url)
+	resp, err := cs.client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
@@ -178,34 +206,8 @@ func (c *cloudlogSync) getStationInfo(url, apiKey string) ([]cloudlogStationInfo
 	return stations, nil
 }
 
-func (s *server) handleCloudlogStations(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	var body struct {
-		URL    string `json:"url"`
-		APIKey string `json:"api_key"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON"})
-		return
-	}
-
-	stations, err := s.cloudlog.getStationInfo(body.URL, body.APIKey)
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	json.NewEncoder(w).Encode(stations)
-}
-
-func (s *server) handleCloudlogTest(w http.ResponseWriter, r *http.Request) {
+// HandleTest handles POST /api/cloudlog/test.
+func (cs *CloudlogService) HandleTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -223,7 +225,7 @@ func (s *server) handleCloudlogTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.cloudlog.testConnection(body.URL, body.APIKey, body.StationID)
+	err := cs.testConnection(body.URL, body.APIKey, body.StationID)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
@@ -231,4 +233,32 @@ func (s *server) handleCloudlogTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]string{"message": "OK"})
+}
+
+// HandleStations handles POST /api/cloudlog/stations.
+func (cs *CloudlogService) HandleStations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var body struct {
+		URL    string `json:"url"`
+		APIKey string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON"})
+		return
+	}
+
+	stations, err := cs.getStationInfo(body.URL, body.APIKey)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(stations)
 }

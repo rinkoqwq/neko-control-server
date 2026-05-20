@@ -10,13 +10,15 @@ import (
 	"go-rig-control/pkg/hamlib"
 )
 
-func (s *server) handleDevicesRigs(w http.ResponseWriter, r *http.Request) {
+// handleDevicesRigs returns the list of supported rig models.
+func handleDevicesRigs(w http.ResponseWriter, r *http.Request) {
 	rigs := hamlib.ListRigs()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(rigs)
 }
 
-func (s *server) handleDevicesAudio(w http.ResponseWriter, r *http.Request) {
+// handleDevicesAudio returns the list of capture and playback audio devices.
+func handleDevicesAudio(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "true"
 	capture, playback, err := audio.ListDevicesJSON(refresh)
 	if err != nil {
@@ -38,7 +40,8 @@ func (s *server) handleDevicesAudio(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *server) handleDevicesSerial(w http.ResponseWriter, r *http.Request) {
+// handleDevicesSerial returns the list of available serial ports.
+func handleDevicesSerial(w http.ResponseWriter, r *http.Request) {
 	detailed, err := enumerator.GetDetailedPortsList()
 	var ports []string
 	if err == nil {
