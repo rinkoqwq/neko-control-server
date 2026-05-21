@@ -192,6 +192,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist/
+          pattern: neko-control-*
 
       - name: Create release
         uses: softprops/action-gh-release@v2
