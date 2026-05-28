@@ -55,6 +55,8 @@ func Open(dbPath, dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("recording: create table: %w", err)
 	}
 
+	return &Store{db: db, dataDir: dataDir}, nil
+}
 
 // Close closes the database connection.
 func (s *Store) Close() error {

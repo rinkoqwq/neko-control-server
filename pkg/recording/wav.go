@@ -59,13 +59,19 @@ func parseWAVHeader(r io.Reader) (*WAVHeader, error) {
 	}, nil
 }
 
-// validateWAV checks that the WAV header describes mono 16-bit PCM.
+// Maximum recording duration in milliseconds.
+const MaxDurationMs = 20000
+
+// validateWAV checks that the WAV header describes mono 16-bit PCM within duration limits.
 func validateWAV(h *WAVHeader) error {
 	if h.NumChannels != 1 {
 		return fmt.Errorf("expected mono audio, got %d channels", h.NumChannels)
 	}
 	if h.BitsPerSample != 16 {
 		return fmt.Errorf("expected 16-bit audio, got %d-bit", h.BitsPerSample)
+	}
+	if dur := h.DurationMs(); dur > MaxDurationMs {
+		return fmt.Errorf("recording too long: %dms (max %dms)", dur, MaxDurationMs)
 	}
 	return nil
 }
