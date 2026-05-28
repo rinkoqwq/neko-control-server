@@ -23,6 +23,7 @@ import (
 	"go-rig-control/pkg/eqstore"
 	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
+	"go-rig-control/pkg/recording"
 	"go-rig-control/pkg/rigprofile"
 	"go-rig-control/pkg/settingstore"
 )
@@ -40,6 +41,7 @@ func main() {
 	turnPass := flag.String("turn-pass", "", "TURN server password")
 	dbPath := flag.String("db", "neko.db", "Path to SQLite database")
 	rigctldAddr := flag.String("rigctld", ":4532", "rigctld TCP listen address (empty to disable)")
+	recordingDir := flag.String("recording-dir", "./data/recordings", "Path to recording storage")
 
 	// Fallback flags: used when no active profile exists
 	model := flag.Uint("model", 0, "Hamlib rig model ID (fallback when no profile)")
@@ -100,6 +102,12 @@ func main() {
 	}
 	defer appSettings.Close()
 
+	recordingStore, err := recording.Open(*dbPath, *recordingDir)
+	if err != nil {
+		log.Fatalf("Failed to open recording store: %v", err)
+	}
+	defer recordingStore.Close()
+
 	// -----------------------------------------------------------------------
 	// Event bus — the backbone connecting all services
 	// -----------------------------------------------------------------------
@@ -119,6 +127,7 @@ func main() {
 	audioSvc := NewAudioService(bus, iceServers)
 	cloudlogSvc := NewCloudlogService(bus)
 	rigctldSvc := NewRigctldService(rigSvc)
+	recordingPlayer := recording.NewPlayer(bus)
 
 	// -----------------------------------------------------------------------
 	// Load initial state
@@ -188,6 +197,43 @@ func main() {
 	rigProfileStore.RegisterRoutes(http.DefaultServeMux, func(p *rigprofile.Profile) {
 		rigSvc.ApplyFullProfile(p)
 	})
+
+	// -----------------------------------------------------------------------
+	// HTTP routes — recordings (callback triggers playback via RigService)
+	// -----------------------------------------------------------------------
+
+	recordingStore.RegisterRoutes(http.DefaultServeMux,
+		func(id int64) error {
+			info, err := recordingStore.Get(id)
+			if err != nil {
+				return err
+			}
+			wavPath := recordingStore.FilePath(id)
+
+			playbackIdx := audioSvc.PlaybackIdx()
+
+			pttDelay := 200
+			if p, _ := rigProfileStore.GetActive(); p != nil && p.Data.PlayPTTDelayMs > 0 {
+				pttDelay = p.Data.PlayPTTDelayMs
+			}
+
+			setPTT := func(on bool) error {
+				return rigSvc.WithRig(func(rig *hamlib.Rig, vfo uint32) error {
+					ptt := hamlib.PTTOff
+					if on {
+						ptt = hamlib.PTTOn
+					}
+					return rig.SetPTT(vfo, ptt)
+				})
+			}
+
+			return recordingPlayer.Play(wavPath, info.Name, info.ID, playbackIdx, pttDelay, setPTT)
+		},
+		func() error {
+			recordingPlayer.Stop()
+			return nil
+		},
+	)
 
 	// -----------------------------------------------------------------------
 	// HTTP routes — device enumeration (stateless)

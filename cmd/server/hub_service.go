@@ -45,6 +45,16 @@ func NewHubService(bus *eventbus.Bus, rig *RigService, poll *PollService) *HubSe
 		})
 	})
 
+	// Subscribe: broadcast recording playback state changes to all WS clients
+	eventbus.Subscribe(bus, func(e eventbus.PlaybackStateChanged) {
+		hs.hub.broadcast(map[string]interface{}{
+			"type":  "playback",
+			"state": e.State,
+			"id":    e.ID,
+			"name":  e.Name,
+		})
+	})
+
 	return hs
 }
 

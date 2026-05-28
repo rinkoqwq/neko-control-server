@@ -31,6 +31,7 @@ type ProfileData struct {
 	Funcs          []string       `json:"funcs"`
 	Levels         []string       `json:"levels"`
 	CustomButtons  []CustomButton `json:"custom_buttons"`
+	PlayPTTDelayMs int            `json:"play_ptt_delay_ms"`
 }
 
 // Profile is a saved rig configuration.

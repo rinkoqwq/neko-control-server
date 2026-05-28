@@ -43,3 +43,12 @@ type CapsChanged struct {
 }
 
 func (CapsChanged) eventTag() {}
+
+// PlaybackStateChanged is published when recording playback state changes.
+type PlaybackStateChanged struct {
+	State string // "playing" | "stopped"
+	ID    int64
+	Name  string
+}
+
+func (PlaybackStateChanged) eventTag() {}

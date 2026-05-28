@@ -230,3 +230,10 @@ func (as *AudioService) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	log.Println("[WS-Audio] Client disconnected")
 }
+
+// PlaybackIdx returns the current playback device index.
+func (as *AudioService) PlaybackIdx() int {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	return as.playbackIdx
+}
