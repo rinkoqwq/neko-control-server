@@ -26,6 +26,15 @@ type Settings struct {
 	CloudlogURL       string `json:"cloudlog_url"`
 	CloudlogAPIKey    string `json:"cloudlog_api_key"`
 	CloudlogStationID string `json:"cloudlog_station_id"`
+
+	PanelLayout *PanelLayout `json:"panel_layout,omitempty"`
+}
+
+// PanelLayout stores the user's panel arrangement preference.
+type PanelLayout struct {
+	Columns int      `json:"columns"`
+	Left    []string `json:"left"`
+	Right   []string `json:"right"`
 }
 
 func Defaults() Settings {
