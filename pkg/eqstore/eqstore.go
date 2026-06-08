@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 // Profile represents one EQ preset row.
@@ -26,30 +24,19 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens (or creates) the SQLite database and ensures the table exists.
-func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("eqstore: open %s: %w", path, err)
-	}
-
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS eq_profiles (
+// Open creates the store using a shared *sql.DB and ensures the table exists.
+func Open(db *sql.DB) (*Store, error) {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS eq_profiles (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
 		settings   TEXT    NOT NULL,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
-		db.Close()
 		return nil, fmt.Errorf("eqstore: create table: %w", err)
 	}
 
 	return &Store{db: db}, nil
-}
-
-// Close closes the database.
-func (s *Store) Close() error {
-	return s.db.Close()
 }
 
 // List returns all profiles.

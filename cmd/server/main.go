@@ -10,6 +10,7 @@
 package main
 
 import (
+	"database/sql"
 	"flag"
 	"log"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 
 	"github.com/pion/webrtc/v4"
+	_ "modernc.org/sqlite"
 
 	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eqstore"
@@ -84,29 +86,33 @@ func main() {
 	// Storage layer
 	// -----------------------------------------------------------------------
 
-	rigProfileStore, err := rigprofile.Open(*dbPath)
+	db, err := sql.Open("sqlite", *dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
-		log.Fatalf("Failed to open rig profile database: %v", err)
+		log.Fatalf("Failed to open database: %v", err)
 	}
-	defer rigProfileStore.Close()
+	defer db.Close()
 
-	eqStore, err := eqstore.Open(*dbPath)
+	rigProfileStore, err := rigprofile.Open(db)
 	if err != nil {
-		log.Fatalf("Failed to open EQ database: %v", err)
+		log.Fatalf("Failed to init rig profile store: %v", err)
 	}
-	defer eqStore.Close()
 
-	appSettings, err := settingstore.Open(*dbPath)
+	eqStore, err := eqstore.Open(db)
 	if err != nil {
-		log.Fatalf("Failed to open settings database: %v", err)
+		log.Fatalf("Failed to init EQ store: %v", err)
 	}
-	defer appSettings.Close()
 
-	recordingStore, err := recording.Open(*dbPath, *recordingDir)
+	appSettings, err := settingstore.Open(db)
 	if err != nil {
-		log.Fatalf("Failed to open recording store: %v", err)
+		log.Fatalf("Failed to init settings store: %v", err)
 	}
-	defer recordingStore.Close()
+
+	recordingStore, err := recording.Open(db, *recordingDir)
+	if err != nil {
+		log.Fatalf("Failed to init recording store: %v", err)
+	}
+
+	// ---
 
 	// -----------------------------------------------------------------------
 	// Event bus — the backbone connecting all services

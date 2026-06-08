@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"time"
 
-
-	_ "modernc.org/sqlite"
 )
 
 // CustomButton defines a user-configured button that sends a raw serial command.
@@ -49,14 +47,9 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens (or creates) the SQLite database and ensures the table exists.
-func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("rigprofile: open %s: %w", path, err)
-	}
-
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS rig_profiles (
+// Open creates the store using a shared *sql.DB and ensures the table exists.
+func Open(db *sql.DB) (*Store, error) {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS rig_profiles (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
 		name       TEXT    NOT NULL,
 		data       TEXT    NOT NULL DEFAULT '{}',
@@ -65,15 +58,10 @@ func Open(path string) (*Store, error) {
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
-		db.Close()
 		return nil, fmt.Errorf("rigprofile: create table: %w", err)
 	}
 
 	return &Store{db: db}, nil
-}
-
-func (s *Store) Close() error {
-	return s.db.Close()
 }
 
 type scanner interface {

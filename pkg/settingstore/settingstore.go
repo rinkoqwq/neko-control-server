@@ -3,10 +3,9 @@ package settingstore
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 // Settings holds global application settings stored as a JSON blob.
@@ -51,27 +50,17 @@ type Store struct {
 	db *sql.DB
 }
 
-func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
+func Open(db *sql.DB) (*Store, error) {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
 		id         INTEGER PRIMARY KEY CHECK (id = 1),
 		data       TEXT     NOT NULL DEFAULT '{}',
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return nil, fmt.Errorf("settingstore: create table: %w", err)
 	}
 
 	return &Store{db: db}, nil
-}
-
-func (s *Store) Close() error {
-	return s.db.Close()
 }
 
 func (s *Store) Get() Settings {
