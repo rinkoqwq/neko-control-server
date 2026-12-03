@@ -10,13 +10,16 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 	_ "modernc.org/sqlite"
@@ -90,6 +93,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to open database: %v", err)
 	}
+	db.SetMaxOpenConns(1)
 	defer db.Close()
 
 	rigProfileStore, err := rigprofile.Open(db)
@@ -224,7 +228,7 @@ func main() {
 			}
 
 			setPTT := func(on bool) error {
-				return rigSvc.WithRig(func(rig *hamlib.Rig, vfo uint32) error {
+				return rigSvc.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
 					ptt := hamlib.PTTOff
 					if on {
 						ptt = hamlib.PTTOn
@@ -275,15 +279,34 @@ func main() {
 	// Graceful shutdown
 	// -----------------------------------------------------------------------
 
+	srv := &http.Server{
+		Addr:    *listen,
+		Handler: http.DefaultServeMux,
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
 	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
+		<-sigCtx.Done()
 		log.Println("Shutting down...")
-		audioSvc.StopAll()
-		os.Exit(0)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+		}
 	}()
 
 	log.Printf("Listening on %s (quick %dms, slow %dms, static from %s)", *listen, *quickMs, *slowMs, *staticDir)
-	log.Fatal(http.ListenAndServe(*listen, nil))
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("HTTP server error: %v", err)
+	}
+
+	// Clean up services in reverse dependency order before deferred rigSvc.Close() and db.Close().
+	rigctldSvc.Stop()
+	pollSvc.Stop()
+	hubSvc.Stop()
+	recordingPlayer.Stop()
+	audioSvc.StopAll()
+	log.Println("Shutdown complete")
 }

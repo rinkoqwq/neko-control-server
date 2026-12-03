@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go-rig-control/pkg/hamlib"
 )
@@ -15,6 +17,9 @@ import (
 // All rig access goes through RigService.
 type RigctldService struct {
 	rig *RigService
+
+	mu sync.Mutex
+	ln net.Listener
 }
 
 // NewRigctldService creates the rigctld service.
@@ -26,16 +31,35 @@ func NewRigctldService(rig *RigService) *RigctldService {
 func (rs *RigctldService) Start(addr string) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("[rigctld] Failed to listen on %s: %v", addr, err)
+		log.Printf("[rigctld] Failed to listen on %s: %v", addr, err)
+		return
 	}
+	rs.mu.Lock()
+	rs.ln = ln
+	rs.mu.Unlock()
+
 	log.Printf("[rigctld] Listening on %s", addr)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			log.Printf("[rigctld] Accept error: %v", err)
 			continue
 		}
 		go rs.handleConn(conn)
+	}
+}
+
+// Stop closes the rigctld TCP listener if active.
+func (rs *RigctldService) Stop() {
+	rs.mu.Lock()
+	ln := rs.ln
+	rs.ln = nil
+	rs.mu.Unlock()
+	if ln != nil {
+		ln.Close()
 	}
 }
 
@@ -177,6 +201,10 @@ func errCode(err error) int {
 
 func (rs *RigctldService) withRig(fn func(rig *hamlib.Rig, vfo uint32) string) string {
 	return rs.rig.WithRigReturning(fn)
+}
+
+func (rs *RigctldService) withRigWrite(fn func(rig *hamlib.Rig, vfo uint32) string) string {
+	return rs.rig.WithRigWriteReturning(fn)
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +365,7 @@ func (rs *RigctldService) setFreq(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetFreq(vfo, freq); err != nil {
 			return rprt(errCode(err))
 		}
@@ -358,7 +386,7 @@ func (rs *RigctldService) setMode(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetMode(vfo, mode, width); err != nil {
 			return rprt(errCode(err))
 		}
@@ -371,7 +399,7 @@ func (rs *RigctldService) setPTT(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetPTT(vfo, ptt); err != nil {
 			return rprt(errCode(err))
 		}
@@ -381,7 +409,7 @@ func (rs *RigctldService) setPTT(args string) string {
 
 func (rs *RigctldService) setVFO(args string) string {
 	v := hamlib.ParseVFO(strings.ToUpper(strings.TrimSpace(args)))
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetVFO(v); err != nil {
 			return rprt(errCode(err))
 		}
@@ -399,7 +427,7 @@ func (rs *RigctldService) setSplitVFO(args string) string {
 		return rprt(-1)
 	}
 	txVFO := hamlib.ParseVFO(strings.ToUpper(parts[1]))
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitVFO(vfo, split, txVFO); err != nil {
 			return rprt(errCode(err))
 		}
@@ -412,7 +440,7 @@ func (rs *RigctldService) setSplitFreq(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitFreq(vfo, freq); err != nil {
 			return rprt(errCode(err))
 		}
@@ -433,7 +461,7 @@ func (rs *RigctldService) setSplitMode(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetSplitMode(vfo, mode, width); err != nil {
 			return rprt(errCode(err))
 		}
@@ -450,7 +478,7 @@ func (rs *RigctldService) setLevel(args string) string {
 	if lv == hamlib.LevelNone {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if hamlib.LevelIsFloat(lv) {
 			val, err := strconv.ParseFloat(parts[1], 32)
 			if err != nil {
@@ -485,7 +513,7 @@ func (rs *RigctldService) setFunc(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetFunc(vfo, fn, val != 0); err != nil {
 			return rprt(errCode(err))
 		}
@@ -498,7 +526,7 @@ func (rs *RigctldService) setRIT(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetRIT(vfo, rit); err != nil {
 			return rprt(errCode(err))
 		}
@@ -511,7 +539,7 @@ func (rs *RigctldService) setXIT(args string) string {
 	if err != nil {
 		return rprt(-1)
 	}
-	return rs.withRig(func(rig *hamlib.Rig, vfo uint32) string {
+	return rs.withRigWrite(func(rig *hamlib.Rig, vfo uint32) string {
 		if err := rig.SetXIT(vfo, xit); err != nil {
 			return rprt(errCode(err))
 		}

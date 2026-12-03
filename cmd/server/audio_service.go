@@ -108,7 +108,9 @@ func (as *AudioService) HandleConfig(w http.ResponseWriter, r *http.Request) {
 		js := iceServerJSON{URLs: srv.URLs}
 		if srv.Username != "" {
 			js.Username = srv.Username
-			js.Credential = srv.Credential.(string)
+			if cred, ok := srv.Credential.(string); ok {
+				js.Credential = cred
+			}
 		}
 		jsServers = append(jsServers, js)
 	}
@@ -144,13 +146,24 @@ func (as *AudioService) HandleOffer(w http.ResponseWriter, r *http.Request) {
 	as.webrtcSession = session
 	as.mu.Unlock()
 
+	cleanupSession := func() {
+		session.Stop()
+		as.mu.Lock()
+		if as.webrtcSession == session {
+			as.webrtcSession = nil
+		}
+		as.mu.Unlock()
+	}
+
 	answer, err := session.HandleOffer(offer)
 	if err != nil {
+		cleanupSession()
 		http.Error(w, fmt.Sprintf("Failed to handle offer: %v", err), http.StatusInternalServerError)
 		return
 	}
 
 	if err := session.Start(); err != nil {
+		cleanupSession()
 		http.Error(w, fmt.Sprintf("Failed to start session: %v", err), http.StatusInternalServerError)
 		return
 	}

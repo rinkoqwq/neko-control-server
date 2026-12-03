@@ -50,6 +50,7 @@ static int do_list_rigs() {
 import "C"
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
@@ -1005,19 +1006,30 @@ type RigInfo struct {
 	ModelName string `json:"model_name"`
 }
 
+var (
+	listRigsOnce  sync.Once
+	listRigsCache []RigInfo
+)
+
 // ListRigs returns all registered Hamlib rig models.
+// Results are cached because supported Hamlib models are static for the process lifetime.
 func ListRigs() []RigInfo {
-	C.do_list_rigs()
-	count := int(C.rig_list_count)
-	out := make([]RigInfo, count)
-	for i := 0; i < count; i++ {
-		e := C.rig_list_buf[i]
-		out[i] = RigInfo{
-			Model:     int(e.model),
-			MfgName:   C.GoString(&e.mfg_name[0]),
-			ModelName: C.GoString(&e.model_name[0]),
+	listRigsOnce.Do(func() {
+		C.do_list_rigs()
+		count := int(C.rig_list_count)
+		cache := make([]RigInfo, count)
+		for i := 0; i < count; i++ {
+			e := C.rig_list_buf[i]
+			cache[i] = RigInfo{
+				Model:     int(e.model),
+				MfgName:   C.GoString(&e.mfg_name[0]),
+				ModelName: C.GoString(&e.model_name[0]),
+			}
 		}
-	}
+		listRigsCache = cache
+	})
+	out := make([]RigInfo, len(listRigsCache))
+	copy(out, listRigsCache)
 	return out
 }
 
@@ -1123,6 +1135,9 @@ func ParseRptrShift(name string) int {
 
 // SendRaw sends raw bytes to the rig and returns the reply.
 func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
+	if len(cmd) == 0 {
+		return nil, fmt.Errorf("hamlib: empty raw command")
+	}
 	reply := make([]byte, 512)
 	term := C.uchar(0x0a) // LF terminator
 	rc := C.rig_send_raw(r.handle,

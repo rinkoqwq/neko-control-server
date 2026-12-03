@@ -43,7 +43,8 @@ func (p *Player) Play(wavPath string, name string, id int64, playbackIdx int, pt
 		return nil // already playing, ignore
 	}
 	p.playing = true
-	p.stopCh = make(chan struct{})
+	stopCh := make(chan struct{})
+	p.stopCh = stopCh
 	p.mu.Unlock()
 
 	// Read WAV file
@@ -69,7 +70,7 @@ func (p *Player) Play(wavPath string, name string, id int64, playbackIdx int, pt
 	}
 
 	// Start playback in goroutine
-	go p.playbackLoop(pcmData, sampleRate, name, id, playbackIdx, pttDelayMs, setPTT)
+	go p.playbackLoop(stopCh, pcmData, sampleRate, name, id, playbackIdx, pttDelayMs, setPTT)
 
 	return nil
 }
@@ -77,11 +78,12 @@ func (p *Player) Play(wavPath string, name string, id int64, playbackIdx int, pt
 // Stop stops the current playback and releases PTT.
 func (p *Player) Stop() {
 	p.mu.Lock()
-	if !p.playing {
+	if !p.playing || p.stopCh == nil {
 		p.mu.Unlock()
 		return
 	}
 	close(p.stopCh)
+	p.stopCh = nil
 	p.mu.Unlock()
 	// The goroutine will handle PTT OFF and cleanup
 }
@@ -89,10 +91,11 @@ func (p *Player) Stop() {
 func (p *Player) setDone() {
 	p.mu.Lock()
 	p.playing = false
+	p.stopCh = nil
 	p.mu.Unlock()
 }
 
-func (p *Player) playbackLoop(pcmData []byte, sampleRate uint32, name string, id int64, playbackIdx int, pttDelayMs int, setPTT func(bool) error) {
+func (p *Player) playbackLoop(stopCh <-chan struct{}, pcmData []byte, sampleRate uint32, name string, id int64, playbackIdx int, pttDelayMs int, setPTT func(bool) error) {
 	defer p.setDone()
 
 	// Publish playing state
@@ -139,7 +142,7 @@ func (p *Player) playbackLoop(pcmData []byte, sampleRate uint32, name string, id
 
 	// Wait for PTT stabilization
 	select {
-	case <-p.stopCh:
+	case <-stopCh:
 		return
 	case <-time.After(time.Duration(pttDelayMs) * time.Millisecond):
 	}
@@ -152,7 +155,7 @@ func (p *Player) playbackLoop(pcmData []byte, sampleRate uint32, name string, id
 	// Feed PCM data frame by frame
 	for offset := 0; offset < len(pcmData); offset += bytesPerFrame {
 		select {
-		case <-p.stopCh:
+		case <-stopCh:
 			log.Printf("[Recording] Playback stopped by user")
 			return
 		default:

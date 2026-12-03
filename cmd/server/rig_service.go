@@ -2,16 +2,21 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
 	"go-rig-control/pkg/rigprofile"
 )
+
+// ErrRigNotConnected is returned when a rig operation is attempted without an open rig.
+var ErrRigNotConnected = errors.New("rig not connected")
 
 // FuncEntry describes a rig function to monitor.
 type FuncEntry struct {
@@ -38,6 +43,7 @@ type inMsg struct {
 	VFO      string  `json:"vfo,omitempty"`
 	Func     string  `json:"func,omitempty"`
 	Level    string  `json:"level,omitempty"`
+	Seq      uint64  `json:"seq,omitempty"`
 }
 
 // alwaysReadLevels are meter levels polled regardless of active profile.
@@ -49,24 +55,38 @@ var alwaysReadLevels = map[string]bool{
 
 // RigService owns all rig state: the hamlib.Rig pointer, capabilities,
 // profile filtering, and the reconnect logic.
+//
+// Lock ordering: always acquire mu before capsMu if both are needed.
+// mu serializes all Hamlib Cgo calls (Hamlib rig handles are not thread-safe).
+// capsMu protects metadata snapshots so UI/rigctld status queries don't block on serial I/O.
 type RigService struct {
 	bus *eventbus.Bus
 
-	mu   sync.RWMutex
-	rig  *hamlib.Rig
+	mu  sync.Mutex
+	rig *hamlib.Rig
 
-	allFuncCaps  []FuncEntry
-	allLevelCaps []LevelEntry
-	funcs        []FuncEntry  // active subset (filtered by profile)
-	levels       []LevelEntry
-
+	capsMu          sync.RWMutex
+	connected       bool
+	rigInfo         string
+	allFuncCaps     []FuncEntry
+	allLevelCaps    []LevelEntry
+	funcs           []FuncEntry // active subset (filtered by profile)
+	levels          []LevelEntry
 	activeProfileID int64
+
 	rigProfileStore *rigprofile.Store
 
 	currentModel    uint32
 	currentPort     string
 	currentBaudRate int
 	currentStopBits int
+
+	// pendingCmds tracks queued or in-flight interactive commands so
+	// background polling yields the serial lock immediately.
+	pendingCmds atomic.Int32
+	// writeSeq increments whenever a write/config change happens on the rig.
+	// Pollers compare writeSeq before and after a poll cycle and drop stale snapshots.
+	writeSeq atomic.Uint64
 }
 
 // NewRigService creates the service. Does NOT open a rig — call LoadProfile() or LoadFallback() after.
@@ -77,72 +97,131 @@ func NewRigService(bus *eventbus.Bus, store *rigprofile.Store) *RigService {
 	}
 }
 
-// WithRig executes fn under a read lock. Returns error if rig is nil.
-// Used by PollService for polling and HubService for commands.
+// BeginCommand marks an interactive command as pending so background polls yield.
+func (rs *RigService) BeginCommand() {
+	rs.pendingCmds.Add(1)
+}
+
+// EndCommand marks a pending interactive command as completed.
+func (rs *RigService) EndCommand() {
+	rs.pendingCmds.Add(-1)
+}
+
+// HasPendingCommands returns true if any interactive command is waiting or running.
+func (rs *RigService) HasPendingCommands() bool {
+	return rs.pendingCmds.Load() > 0
+}
+
+// WriteSeq returns the current rig write generation counter.
+func (rs *RigService) WriteSeq() uint64 {
+	return rs.writeSeq.Load()
+}
+
+// BumpWriteSeq increments and returns the write generation counter.
+func (rs *RigService) BumpWriteSeq() uint64 {
+	return rs.writeSeq.Add(1)
+}
+
+// WithRig executes fn under the exclusive rig mutex. Returns ErrRigNotConnected if rig is nil.
+// Used by PollService for polling and recording playback for PTT.
 func (rs *RigService) WithRig(fn func(rig *hamlib.Rig, vfo uint32) error) error {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if rs.rig == nil {
-		return fmt.Errorf("rig not connected")
+		return ErrRigNotConnected
 	}
 	return fn(rs.rig, hamlib.VFOCurrent)
 }
 
-// WithRigReturning is like WithRig but returns a string. Used by RigctldService.
+// WithRigWrite executes a priority write operation under the exclusive rig mutex,
+// signaling pollers to yield and invalidating any in-flight poll snapshots.
+func (rs *RigService) WithRigWrite(fn func(rig *hamlib.Rig, vfo uint32) error) error {
+	rs.BeginCommand()
+	defer rs.EndCommand()
+	rs.BumpWriteSeq()
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig == nil {
+		return ErrRigNotConnected
+	}
+	err := fn(rs.rig, hamlib.VFOCurrent)
+	rs.BumpWriteSeq()
+	return err
+}
+
+// WithRigReturning is like WithRig but returns a string. Used by RigctldService read commands.
 func (rs *RigService) WithRigReturning(fn func(rig *hamlib.Rig, vfo uint32) string) string {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if rs.rig == nil {
 		return "RPRT -8\n" // RIG_EPROTO
 	}
 	return fn(rs.rig, hamlib.VFOCurrent)
 }
 
-// WithRigAndCaps provides rig access plus the current filtered caps under one read lock.
-// Used by PollService which needs both the rig and the filtered levels/funcs.
-// fn is not called if rig is nil.
-func (rs *RigService) WithRigAndCaps(fn func(rig *hamlib.Rig, vfo uint32, levels []LevelEntry, funcs []FuncEntry)) {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
+// WithRigWriteReturning is like WithRigReturning for rigctld write commands.
+// It prioritizes the command over polling and bumps writeSeq to invalidate stale poll snapshots.
+func (rs *RigService) WithRigWriteReturning(fn func(rig *hamlib.Rig, vfo uint32) string) string {
+	rs.BeginCommand()
+	defer rs.EndCommand()
+	rs.BumpWriteSeq()
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if rs.rig == nil {
-		return
+		return "RPRT -8\n" // RIG_EPROTO
 	}
-	fn(rs.rig, hamlib.VFOCurrent, rs.levels, rs.funcs)
+	resp := fn(rs.rig, hamlib.VFOCurrent)
+	rs.BumpWriteSeq()
+	return resp
+}
+
+// CapsCopy returns copies of the active filtered levels and funcs without blocking on serial I/O.
+func (rs *RigService) CapsCopy() ([]LevelEntry, []FuncEntry) {
+	rs.capsMu.RLock()
+	defer rs.capsMu.RUnlock()
+
+	levels := make([]LevelEntry, len(rs.levels))
+	copy(levels, rs.levels)
+	funcs := make([]FuncEntry, len(rs.funcs))
+	copy(funcs, rs.funcs)
+	return levels, funcs
 }
 
 // IsConnected returns true if a rig is currently open.
 func (rs *RigService) IsConnected() bool {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
-	return rs.rig != nil
+	rs.capsMu.RLock()
+	defer rs.capsMu.RUnlock()
+	return rs.connected
 }
 
-// GetInfo returns the rig info string, or "No rig" if disconnected.
+// GetInfo returns the cached rig info string, or "No rig" if disconnected.
 func (rs *RigService) GetInfo() string {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
-	if rs.rig == nil {
+	rs.capsMu.RLock()
+	defer rs.capsMu.RUnlock()
+	if !rs.connected {
 		return "No rig"
 	}
-	return rs.rig.GetInfo()
+	return rs.rigInfo
 }
 
-// Rig returns the raw rig pointer and whether it's nil. Caller must hold no locks.
-// Used for dump_state which needs multiple method calls.
+// RigLocked acquires the exclusive rig mutex and returns the raw rig pointer with an unlock func.
+// Used for dump_state which reads multiple capability fields.
 func (rs *RigService) RigLocked() (*hamlib.Rig, func()) {
-	rs.mu.RLock()
-	return rs.rig, rs.mu.RUnlock
+	rs.mu.Lock()
+	return rs.rig, rs.mu.Unlock
 }
 
 // CapsSnapshot returns the current capabilities for sending to a client.
 func (rs *RigService) CapsSnapshot() map[string]interface{} {
-	rs.mu.RLock()
-	allFuncs := rs.allFuncCaps
-	allLevels := rs.allLevelCaps
-	funcs := rs.funcs
-	levels := rs.levels
+	rs.capsMu.RLock()
+	allFuncs := append([]FuncEntry(nil), rs.allFuncCaps...)
+	allLevels := append([]LevelEntry(nil), rs.allLevelCaps...)
+	funcs := append([]FuncEntry(nil), rs.funcs...)
+	levels := append([]LevelEntry(nil), rs.levels...)
 	activeProfile := rs.activeProfileID
-	rs.mu.RUnlock()
+	rs.capsMu.RUnlock()
 
 	if allFuncs == nil {
 		allFuncs = []FuncEntry{}
@@ -169,59 +248,54 @@ func (rs *RigService) CapsSnapshot() map[string]interface{} {
 
 // HandleCommand processes a single rig command from a client.
 func (rs *RigService) HandleCommand(msg inMsg) error {
-	rs.mu.RLock()
-	defer rs.mu.RUnlock()
-	if rs.rig == nil {
-		return fmt.Errorf("rig not connected")
-	}
-	vfo := uint32(hamlib.VFOCurrent)
+	return rs.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
+		switch msg.Type {
+		case "setFreq":
+			return rig.SetFreq(vfo, msg.Value)
 
-	switch msg.Type {
-	case "setFreq":
-		return rs.rig.SetFreq(vfo, msg.Value)
+		case "setMode":
+			mode := hamlib.ParseMode(strings.ToUpper(msg.Mode))
+			if mode == hamlib.ModeNone {
+				return fmt.Errorf("unknown mode: %s", msg.Mode)
+			}
+			pb := msg.Passband
+			if pb < 0 {
+				pb = hamlib.PassbandNoChange
+			}
+			return rig.SetMode(vfo, mode, pb)
 
-	case "setMode":
-		mode := hamlib.ParseMode(strings.ToUpper(msg.Mode))
-		if mode == hamlib.ModeNone {
-			return fmt.Errorf("unknown mode: %s", msg.Mode)
+		case "setVFO":
+			v := hamlib.ParseVFO(strings.ToUpper(msg.VFO))
+			return rig.SetVFO(v)
+
+		case "setPTT":
+			ptt := hamlib.PTTOff
+			if msg.Value != 0 {
+				ptt = hamlib.PTTOn
+			}
+			return rig.SetPTT(vfo, ptt)
+
+		case "setFunc":
+			fn := hamlib.ParseFunc(strings.ToUpper(msg.Func))
+			if fn == hamlib.FuncNone {
+				return fmt.Errorf("unknown function: %s", msg.Func)
+			}
+			return rig.SetFunc(vfo, fn, msg.Value != 0)
+
+		case "setLevel":
+			lv := hamlib.ParseLevel(strings.ToUpper(msg.Level))
+			if lv == hamlib.LevelNone {
+				return fmt.Errorf("unknown level: %s", msg.Level)
+			}
+			if hamlib.LevelIsFloat(lv) {
+				return rig.SetLevelFloat(vfo, lv, float32(msg.Value))
+			}
+			return rig.SetLevelInt(vfo, lv, int(msg.Value))
+
+		default:
+			return fmt.Errorf("unknown command: %s", msg.Type)
 		}
-		pb := msg.Passband
-		if pb < 0 {
-			pb = hamlib.PassbandNoChange
-		}
-		return rs.rig.SetMode(vfo, mode, pb)
-
-	case "setVFO":
-		v := hamlib.ParseVFO(strings.ToUpper(msg.VFO))
-		return rs.rig.SetVFO(v)
-
-	case "setPTT":
-		ptt := hamlib.PTTOff
-		if msg.Value != 0 {
-			ptt = hamlib.PTTOn
-		}
-		return rs.rig.SetPTT(vfo, ptt)
-
-	case "setFunc":
-		fn := hamlib.ParseFunc(strings.ToUpper(msg.Func))
-		if fn == hamlib.FuncNone {
-			return fmt.Errorf("unknown function: %s", msg.Func)
-		}
-		return rs.rig.SetFunc(vfo, fn, msg.Value != 0)
-
-	case "setLevel":
-		lv := hamlib.ParseLevel(strings.ToUpper(msg.Level))
-		if lv == hamlib.LevelNone {
-			return fmt.Errorf("unknown level: %s", msg.Level)
-		}
-		if hamlib.LevelIsFloat(lv) {
-			return rs.rig.SetLevelFloat(vfo, lv, float32(msg.Value))
-		}
-		return rs.rig.SetLevelInt(vfo, lv, int(msg.Value))
-
-	default:
-		return fmt.Errorf("unknown command: %s", msg.Type)
-	}
+	})
 }
 
 // HandleSendCommand handles the POST /api/rig/send-command HTTP endpoint.
@@ -240,22 +314,20 @@ func (rs *RigService) HandleSendCommand(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	rs.mu.RLock()
-	rig := rs.rig
-	rs.mu.RUnlock()
-
-	if rig == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(w).Encode(map[string]string{"error": "rig not connected"})
-		return
-	}
-
-	reply, err := rig.SendRaw([]byte(body.Command))
+	var reply []byte
+	err := rs.WithRigWrite(func(rig *hamlib.Rig, _ uint32) error {
+		var sendErr error
+		reply, sendErr = rig.SendRaw([]byte(body.Command))
+		return sendErr
+	})
 	if err != nil {
-		log.Printf("[SendCommand] error: %v", err)
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		if errors.Is(err, ErrRigNotConnected) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			log.Printf("[SendCommand] error: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
@@ -309,10 +381,10 @@ func capsFromRig(rig *hamlib.Rig) ([]FuncEntry, []LevelEntry) {
 	return funcs, levels
 }
 
-// applyProfile filters allCaps by the given profile.
+// applyProfileLocked filters allCaps by the given profile.
 // nil profile = use all caps (no filtering).
-// Caller must hold mu write lock or be in single-threaded init.
-func (rs *RigService) applyProfile(p *rigprofile.Profile) {
+// Caller must hold capsMu write lock.
+func (rs *RigService) applyProfileLocked(p *rigprofile.Profile) {
 	if p == nil {
 		rs.funcs = rs.allFuncCaps
 		rs.levels = rs.allLevelCaps
@@ -345,7 +417,7 @@ func (rs *RigService) applyProfile(p *rigprofile.Profile) {
 	}
 }
 
-// publishCaps publishes a CapsChanged event with current state. Caller should not hold mu.
+// publishCaps publishes a CapsChanged event with current state. Caller should not hold mu or capsMu.
 func (rs *RigService) publishCaps() {
 	snap := rs.CapsSnapshot()
 	eventbus.Publish(rs.bus, eventbus.CapsChanged{
@@ -358,19 +430,34 @@ func (rs *RigService) publishCaps() {
 }
 
 // ApplyFullProfile applies a profile's rig, audio, and func/level settings.
-// It reconnects the rig only if model or port changed. nil = disconnect.
+// It reconnects the rig only if model, port, baud rate, or stop bits changed. nil = disconnect.
 // Publishes ProfileChanged and CapsChanged events.
 func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
+	rs.BeginCommand()
+	rs.BumpWriteSeq()
+
 	if p == nil {
 		rs.mu.Lock()
 		if rs.rig != nil {
 			rs.rig.Close()
 			rs.rig = nil
 		}
+		rs.currentModel = 0
+		rs.currentPort = ""
+		rs.currentBaudRate = 0
+		rs.currentStopBits = 0
+
+		rs.capsMu.Lock()
+		rs.connected = false
+		rs.rigInfo = ""
 		rs.allFuncCaps = nil
 		rs.allLevelCaps = nil
-		rs.applyProfile(nil)
+		rs.applyProfileLocked(nil)
+		rs.capsMu.Unlock()
 		rs.mu.Unlock()
+
+		rs.BumpWriteSeq()
+		rs.EndCommand()
 
 		eventbus.Publish(rs.bus, eventbus.ProfileChanged{
 			Disconnected: true,
@@ -379,25 +466,26 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 		return
 	}
 
-	// Check if rig reconnect is needed
-	rs.mu.RLock()
-	oldModel := rs.currentModel
-	oldPort := rs.currentPort
-	oldBaud := rs.currentBaudRate
-	oldStop := rs.currentStopBits
-	rs.mu.RUnlock()
-
-	needReconnect := uint32(p.Data.RigModel) != oldModel || p.Data.SerialPort != oldPort || p.Data.BaudRate != oldBaud || p.Data.StopBits != oldStop
+	rs.mu.Lock()
+	needReconnect := uint32(p.Data.RigModel) != rs.currentModel ||
+		p.Data.SerialPort != rs.currentPort ||
+		p.Data.BaudRate != rs.currentBaudRate ||
+		p.Data.StopBits != rs.currentStopBits ||
+		rs.rig == nil
 
 	if needReconnect {
-		if err := rs.reconnectRig(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits); err != nil {
+		if err := rs.reconnectRigLocked(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits); err != nil {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
 		}
 	}
 
-	rs.mu.Lock()
-	rs.applyProfile(p)
+	rs.capsMu.Lock()
+	rs.applyProfileLocked(p)
+	rs.capsMu.Unlock()
 	rs.mu.Unlock()
+
+	rs.BumpWriteSeq()
+	rs.EndCommand()
 
 	sampleRate := uint32(p.Data.SampleRate)
 	if sampleRate == 0 {
@@ -416,23 +504,25 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 	rs.publishCaps()
 }
 
-// reconnectRig closes the current rig and opens a new one with the given model/port.
-func (rs *RigService) reconnectRig(model uint32, port string, baudRate, stopBits int) error {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-
+// reconnectRigLocked closes the current rig and opens a new one. Caller must hold mu.
+func (rs *RigService) reconnectRigLocked(model uint32, port string, baudRate, stopBits int) error {
 	if rs.rig != nil {
 		rs.rig.Close()
 		rs.rig = nil
 	}
-	rs.funcs = nil
-	rs.levels = nil
-	rs.allFuncCaps = nil
-	rs.allLevelCaps = nil
 	rs.currentModel = model
 	rs.currentPort = port
 	rs.currentBaudRate = baudRate
 	rs.currentStopBits = stopBits
+
+	rs.capsMu.Lock()
+	rs.connected = false
+	rs.rigInfo = ""
+	rs.funcs = nil
+	rs.levels = nil
+	rs.allFuncCaps = nil
+	rs.allLevelCaps = nil
+	rs.capsMu.Unlock()
 
 	var rig *hamlib.Rig
 	var err error
@@ -447,23 +537,22 @@ func (rs *RigService) reconnectRig(model uint32, port string, baudRate, stopBits
 	}
 
 	rs.rig = rig
-	rs.allFuncCaps, rs.allLevelCaps = capsFromRig(rig)
-	// Re-apply current profile against new caps
-	if rs.activeProfileID > 0 && rs.rigProfileStore != nil {
-		if p, _ := rs.rigProfileStore.Get(rs.activeProfileID); p != nil {
-			rs.applyProfile(p)
-		} else {
-			rs.applyProfile(nil)
-		}
-	} else {
-		rs.applyProfile(nil)
-	}
-	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, rig.GetInfo())
+	info := rig.GetInfo()
+	allFuncs, allLevels := capsFromRig(rig)
+
+	rs.capsMu.Lock()
+	rs.connected = true
+	rs.rigInfo = info
+	rs.allFuncCaps = allFuncs
+	rs.allLevelCaps = allLevels
+	rs.capsMu.Unlock()
+
+	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, info)
 	return nil
 }
 
-// openRig attempts to open the rig and updates caps. Caller must hold mu.
-func (rs *RigService) openRig(model uint32, port string, baudRate, stopBits int) {
+// openRigLocked attempts to open the rig and updates caps. Caller must hold mu.
+func (rs *RigService) openRigLocked(model uint32, port string, baudRate, stopBits int) {
 	rs.currentModel = model
 	rs.currentPort = port
 	rs.currentBaudRate = baudRate
@@ -476,13 +565,23 @@ func (rs *RigService) openRig(model uint32, port string, baudRate, stopBits int)
 	} else {
 		rig, err = hamlib.Open(model)
 	}
+
+	var info string
 	if err != nil {
 		log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
 	} else {
 		rs.rig = rig
-		log.Printf("Rig opened: model=%d port=%q info=%q", model, port, rig.GetInfo())
+		info = rig.GetInfo()
+		log.Printf("Rig opened: model=%d port=%q info=%q", model, port, info)
 	}
-	rs.allFuncCaps, rs.allLevelCaps = capsFromRig(rs.rig)
+
+	allFuncs, allLevels := capsFromRig(rs.rig)
+	rs.capsMu.Lock()
+	rs.connected = rs.rig != nil
+	rs.rigInfo = info
+	rs.allFuncCaps = allFuncs
+	rs.allLevelCaps = allLevels
+	rs.capsMu.Unlock()
 }
 
 // LoadProfile opens a rig from a profile (used during init).
@@ -494,8 +593,10 @@ func (rs *RigService) LoadProfile(p *rigprofile.Profile) {
 
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.openRig(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits)
-	rs.applyProfile(p)
+	rs.openRigLocked(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits)
+	rs.capsMu.Lock()
+	rs.applyProfileLocked(p)
+	rs.capsMu.Unlock()
 }
 
 // LoadFallback opens a rig from CLI flags (used during init when no profile exists).
@@ -505,8 +606,10 @@ func (rs *RigService) LoadFallback(model uint32, port string, baudRate, stopBits
 
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.openRig(model, port, baudRate, stopBits)
-	rs.applyProfile(nil)
+	rs.openRigLocked(model, port, baudRate, stopBits)
+	rs.capsMu.Lock()
+	rs.applyProfileLocked(nil)
+	rs.capsMu.Unlock()
 }
 
 // Close closes the rig connection if open.
@@ -517,6 +620,10 @@ func (rs *RigService) Close() {
 		rs.rig.Close()
 		rs.rig = nil
 	}
+	rs.capsMu.Lock()
+	rs.connected = false
+	rs.rigInfo = ""
+	rs.capsMu.Unlock()
 }
 
 // rigModelName returns the human-readable name for a rig model ID.
