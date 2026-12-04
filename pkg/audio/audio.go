@@ -14,6 +14,38 @@ import (
 	"github.com/gen2brain/malgo"
 )
 
+// CaptureSource provides PCM int16 audio frames captured from a sound card or rig stream.
+type CaptureSource interface {
+	Start() error
+	Stop()
+	Frames() <-chan []int16
+	Stats() CaptureStats
+	Close()
+}
+
+// PlaybackSink accepts PCM int16 audio frames for playback to a sound card or rig stream.
+type PlaybackSink interface {
+	Start() error
+	Stop()
+	WritePCM(pcm []int16)
+	Stats() PlayerStats
+	Close()
+}
+
+// DrainableSink is an optional interface implemented by sinks that can flush queued TX audio.
+type DrainableSink interface {
+	Drain(timeoutMs int) error
+}
+
+// NoopPlayer discards TX audio frames (used when a rig network session is RX-only).
+type NoopPlayer struct{}
+
+func (NoopPlayer) Start() error       { return nil }
+func (NoopPlayer) Stop()              {}
+func (NoopPlayer) WritePCM([]int16)   {}
+func (NoopPlayer) Stats() PlayerStats { return PlayerStats{} }
+func (NoopPlayer) Close()             {}
+
 // CaptureStats holds capture-side health counters.
 type CaptureStats struct {
 	DroppedFrames uint64 `json:"droppedFrames"`

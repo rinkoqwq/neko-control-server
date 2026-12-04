@@ -19,17 +19,25 @@ type CustomButton struct {
 // ProfileData holds all rig configuration stored as a JSON blob.
 // New fields get zero-value defaults automatically — no DB migration needed.
 type ProfileData struct {
-	RigModel       int            `json:"rig_model"`
-	SerialPort     string         `json:"serial_port"`
-	BaudRate       int            `json:"baud_rate"`
-	StopBits       int            `json:"stop_bits"`
-	CaptureDevice  int            `json:"capture_device"`
-	PlaybackDevice int            `json:"playback_device"`
-	SampleRate     int            `json:"sample_rate"`
-	Funcs          []string       `json:"funcs"`
-	Levels         []string       `json:"levels"`
-	CustomButtons  []CustomButton `json:"custom_buttons"`
-	PlayPTTDelayMs int            `json:"play_ptt_delay_ms"`
+	RigModel         int            `json:"rig_model"`
+	SerialPort       string         `json:"serial_port"`
+	BaudRate         int            `json:"baud_rate"`
+	StopBits         int            `json:"stop_bits"`
+	NetUsername      string         `json:"net_username,omitempty"`
+	NetPassword      string         `json:"net_password,omitempty"`
+	NetControlPort   int            `json:"net_control_port,omitempty"`
+	NetRadioIndex    *int           `json:"net_radio_index,omitempty"`
+	NetRadioName     string         `json:"net_radio_name,omitempty"`
+	NetTXEnable      *bool          `json:"net_tx_enable,omitempty"`
+	NetAutoReconnect bool           `json:"net_auto_reconnect,omitempty"`
+	AudioSource      string         `json:"audio_source,omitempty"` // "" / "local" / "rig"
+	CaptureDevice    int            `json:"capture_device"`
+	PlaybackDevice   int            `json:"playback_device"`
+	SampleRate       int            `json:"sample_rate"`
+	Funcs            []string       `json:"funcs"`
+	Levels           []string       `json:"levels"`
+	CustomButtons    []CustomButton `json:"custom_buttons"`
+	PlayPTTDelayMs   int            `json:"play_ptt_delay_ms"`
 }
 
 // Profile is a saved rig configuration.

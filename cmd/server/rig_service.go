@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
 	"go-rig-control/pkg/rigprofile"
@@ -76,10 +77,8 @@ type RigService struct {
 
 	rigProfileStore *rigprofile.Store
 
-	currentModel    uint32
-	currentPort     string
-	currentBaudRate int
-	currentStopBits int
+	currentCfg rigConnKey
+	rxOnlyMode bool
 
 	// pendingCmds tracks queued or in-flight interactive commands so
 	// background polling yields the serial lock immediately.
@@ -87,6 +86,90 @@ type RigService struct {
 	// writeSeq increments whenever a write/config change happens on the rig.
 	// Pollers compare writeSeq before and after a poll cycle and drop stale snapshots.
 	writeSeq atomic.Uint64
+}
+
+// rigConnKey is a comparable snapshot of connection parameters used to detect reconnect triggers.
+type rigConnKey struct {
+	model            uint32
+	port             string
+	baudRate         int
+	stopBits         int
+	netUsername      string
+	netPassword      string
+	netControlPort   int
+	netRadioIndex    int
+	netRadioName     string
+	netSampleRate    int
+	netTXEnable      bool
+	netAutoReconnect bool
+}
+
+func (k rigConnKey) toOpenConfig() hamlib.OpenConfig {
+	txEnable := k.netTXEnable
+	return hamlib.OpenConfig{
+		Model:            k.model,
+		Port:             k.port,
+		BaudRate:         k.baudRate,
+		StopBits:         k.stopBits,
+		NetUsername:      k.netUsername,
+		NetPassword:      k.netPassword,
+		NetControlPort:   k.netControlPort,
+		NetRadioIndex:    k.netRadioIndex,
+		NetRadioName:     k.netRadioName,
+		NetSampleRate:    k.netSampleRate,
+		NetTXEnable:      &txEnable,
+		NetAutoReconnect: k.netAutoReconnect,
+	}
+}
+
+func normalizeNetSampleRate(rate int) int {
+	switch rate {
+	case 48000, 24000, 16000, 12000, 8000:
+		return rate
+	default:
+		return 48000
+	}
+}
+
+func profileToConnKey(p *rigprofile.Profile) rigConnKey {
+	radioIdx := 0
+	if p.Data.NetRadioIndex != nil {
+		radioIdx = *p.Data.NetRadioIndex
+	}
+	txEnable := true
+	if p.Data.NetTXEnable != nil {
+		txEnable = *p.Data.NetTXEnable
+	}
+	return rigConnKey{
+		model:            uint32(p.Data.RigModel),
+		port:             strings.TrimSpace(p.Data.SerialPort),
+		baudRate:         p.Data.BaudRate,
+		stopBits:         p.Data.StopBits,
+		netUsername:      p.Data.NetUsername,
+		netPassword:      p.Data.NetPassword,
+		netControlPort:   p.Data.NetControlPort,
+		netRadioIndex:    radioIdx,
+		netRadioName:     strings.TrimSpace(p.Data.NetRadioName),
+		netSampleRate:    normalizeNetSampleRate(p.Data.SampleRate),
+		netTXEnable:      txEnable,
+		netAutoReconnect: p.Data.NetAutoReconnect,
+	}
+}
+
+func resolveAudioSource(p *rigprofile.Profile) string {
+	if p == nil {
+		return "local"
+	}
+	switch p.Data.AudioSource {
+	case "rig", "local":
+		return p.Data.AudioSource
+	default:
+		model := uint32(p.Data.RigModel)
+		if model != hamlib.ModelDummy && rigModelSupportsStream(model) {
+			return "rig"
+		}
+		return "local"
+	}
 }
 
 // NewRigService creates the service. Does NOT open a rig — call LoadProfile() or LoadFallback() after.
@@ -429,8 +512,60 @@ func (rs *RigService) publishCaps() {
 	})
 }
 
+// OpenAudioStreams opens Hamlib RX (and optionally TX) PCM S16 audio streams on the active rig.
+// The CAT mutex is only held during rig_stream_open; subsequent Read/Write calls never lock RigService.mu.
+func (rs *RigService) OpenAudioStreams(sampleRate uint32) (rx *hamlib.Stream, tx *hamlib.Stream, err error) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig == nil {
+		return nil, nil, ErrRigNotConnected
+	}
+
+	rxCap, txCap := rs.rig.SupportsAudioStream()
+	if !rxCap {
+		return nil, nil, fmt.Errorf("active rig does not support Hamlib RX audio streaming")
+	}
+
+	frameSamples := int(sampleRate) * audio.FrameDuration / 1000
+	rx, err = rs.rig.OpenAudioStream(hamlib.StreamAudioRX, int(sampleRate), audio.Channels, frameSamples)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open rig RX audio stream: %w", err)
+	}
+
+	if txCap && !rs.rxOnlyMode {
+		tx, err = rs.rig.OpenAudioStream(hamlib.StreamAudioTX, int(sampleRate), audio.Channels, frameSamples)
+		if err != nil {
+			log.Printf("[RigAudio] TX audio stream unavailable (continuing in RX-only mode): %v", err)
+			tx = nil
+		}
+	}
+	return rx, tx, nil
+}
+
+// OpenAudioTXStream opens a Hamlib TX PCM S16 audio stream for transmitting audio (e.g. voice recordings).
+func (rs *RigService) OpenAudioTXStream(sampleRate uint32) (*hamlib.Stream, error) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig == nil {
+		return nil, ErrRigNotConnected
+	}
+	if rs.rxOnlyMode {
+		return nil, fmt.Errorf("rig network session is connected in RX-only mode")
+	}
+	_, txCap := rs.rig.SupportsAudioStream()
+	if !txCap {
+		return nil, fmt.Errorf("active rig does not support Hamlib TX audio streaming")
+	}
+	frameSamples := int(sampleRate) * audio.FrameDuration / 1000
+	tx, err := rs.rig.OpenAudioStream(hamlib.StreamAudioTX, int(sampleRate), audio.Channels, frameSamples)
+	if err != nil {
+		return nil, fmt.Errorf("open rig TX audio stream: %w", err)
+	}
+	return tx, nil
+}
+
 // ApplyFullProfile applies a profile's rig, audio, and func/level settings.
-// It reconnects the rig only if model, port, baud rate, or stop bits changed. nil = disconnect.
+// It reconnects the rig only if connection parameters changed. nil = disconnect.
 // Publishes ProfileChanged and CapsChanged events.
 func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 	rs.BeginCommand()
@@ -442,10 +577,8 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 			rs.rig.Close()
 			rs.rig = nil
 		}
-		rs.currentModel = 0
-		rs.currentPort = ""
-		rs.currentBaudRate = 0
-		rs.currentStopBits = 0
+		rs.currentCfg = rigConnKey{}
+		rs.rxOnlyMode = false
 
 		rs.capsMu.Lock()
 		rs.connected = false
@@ -466,15 +599,13 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 		return
 	}
 
+	nextCfg := profileToConnKey(p)
+
 	rs.mu.Lock()
-	needReconnect := uint32(p.Data.RigModel) != rs.currentModel ||
-		p.Data.SerialPort != rs.currentPort ||
-		p.Data.BaudRate != rs.currentBaudRate ||
-		p.Data.StopBits != rs.currentStopBits ||
-		rs.rig == nil
+	needReconnect := nextCfg != rs.currentCfg || rs.rig == nil
 
 	if needReconnect {
-		if err := rs.reconnectRigLocked(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits); err != nil {
+		if err := rs.reconnectRigLocked(nextCfg); err != nil {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
 		}
 	}
@@ -496,24 +627,49 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 		ProfileID:    p.ID,
 		RigModel:     uint32(p.Data.RigModel),
 		RigModelName: rigModelName(uint32(p.Data.RigModel)),
+		AudioSource:  resolveAudioSource(p),
 		CaptureIdx:   p.Data.CaptureDevice,
 		PlaybackIdx:  p.Data.PlaybackDevice,
 		SampleRate:   sampleRate,
+		Reconnected:  needReconnect,
 		Disconnected: false,
 	})
 	rs.publishCaps()
 }
 
+// openRigHandle opens a Hamlib rig with cfg. For network rigs that reject TX audio reservation
+// (e.g. when tuned to WFM broadcast or using an RX-only account), it falls back to RX-only mode.
+func openRigHandle(cfg rigConnKey) (*hamlib.Rig, bool, error) {
+	openCfg := cfg.toOpenConfig()
+	rig, err := hamlib.OpenWithConfig(openCfg)
+	if err == nil {
+		return rig, !cfg.netTXEnable, nil
+	}
+
+	// Fallback: if this is a network-auth rig with TX enabled and handshake failed with protocol error,
+	// retry once with net_tx_enable=0 so RX control and audio still work.
+	if cfg.netTXEnable && rigModelHasNetAuth(cfg.model) && hamlib.IsProto(err) {
+		log.Printf("[Profile] Network rig open with TX audio failed (%v); retrying in RX-only mode", err)
+		rxOnly := false
+		openCfg.NetTXEnable = &rxOnly
+		rig2, err2 := hamlib.OpenWithConfig(openCfg)
+		if err2 == nil {
+			return rig2, true, nil
+		}
+		return nil, false, err2
+	}
+
+	return nil, false, err
+}
+
 // reconnectRigLocked closes the current rig and opens a new one. Caller must hold mu.
-func (rs *RigService) reconnectRigLocked(model uint32, port string, baudRate, stopBits int) error {
+func (rs *RigService) reconnectRigLocked(cfg rigConnKey) error {
 	if rs.rig != nil {
 		rs.rig.Close()
 		rs.rig = nil
 	}
-	rs.currentModel = model
-	rs.currentPort = port
-	rs.currentBaudRate = baudRate
-	rs.currentStopBits = stopBits
+	rs.currentCfg = cfg
+	rs.rxOnlyMode = false
 
 	rs.capsMu.Lock()
 	rs.connected = false
@@ -524,19 +680,14 @@ func (rs *RigService) reconnectRigLocked(model uint32, port string, baudRate, st
 	rs.allLevelCaps = nil
 	rs.capsMu.Unlock()
 
-	var rig *hamlib.Rig
-	var err error
-	if port != "" {
-		rig, err = hamlib.OpenWithPort(model, port, baudRate, stopBits)
-	} else {
-		rig, err = hamlib.Open(model)
-	}
+	rig, rxOnly, err := openRigHandle(cfg)
 	if err != nil {
-		log.Printf("[Profile] Failed to open rig model=%d port=%q: %v", model, port, err)
+		log.Printf("[Profile] Failed to open rig model=%d port=%q: %v", cfg.model, cfg.port, err)
 		return err
 	}
 
 	rs.rig = rig
+	rs.rxOnlyMode = rxOnly
 	info := rig.GetInfo()
 	allFuncs, allLevels := capsFromRig(rig)
 
@@ -547,32 +698,25 @@ func (rs *RigService) reconnectRigLocked(model uint32, port string, baudRate, st
 	rs.allLevelCaps = allLevels
 	rs.capsMu.Unlock()
 
-	log.Printf("[Profile] Rig connected: model=%d port=%q info=%q", model, port, info)
+	log.Printf("[Profile] Rig connected: model=%d port=%q rxOnly=%v info=%q", cfg.model, cfg.port, rxOnly, info)
 	return nil
 }
 
 // openRigLocked attempts to open the rig and updates caps. Caller must hold mu.
-func (rs *RigService) openRigLocked(model uint32, port string, baudRate, stopBits int) {
-	rs.currentModel = model
-	rs.currentPort = port
-	rs.currentBaudRate = baudRate
-	rs.currentStopBits = stopBits
+func (rs *RigService) openRigLocked(cfg rigConnKey) {
+	rs.currentCfg = cfg
+	rs.rxOnlyMode = false
 
-	var rig *hamlib.Rig
-	var err error
-	if port != "" {
-		rig, err = hamlib.OpenWithPort(model, port, baudRate, stopBits)
-	} else {
-		rig, err = hamlib.Open(model)
-	}
+	rig, rxOnly, err := openRigHandle(cfg)
 
 	var info string
 	if err != nil {
 		log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
 	} else {
 		rs.rig = rig
+		rs.rxOnlyMode = rxOnly
 		info = rig.GetInfo()
-		log.Printf("Rig opened: model=%d port=%q info=%q", model, port, info)
+		log.Printf("Rig opened: model=%d port=%q rxOnly=%v info=%q", cfg.model, cfg.port, rxOnly, info)
 	}
 
 	allFuncs, allLevels := capsFromRig(rs.rig)
@@ -587,13 +731,13 @@ func (rs *RigService) openRigLocked(model uint32, port string, baudRate, stopBit
 // LoadProfile opens a rig from a profile (used during init).
 // Does NOT publish events — the init phase is single-threaded.
 func (rs *RigService) LoadProfile(p *rigprofile.Profile) {
-	log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q baud=%d stop=%d",
+	log.Printf("[Profile] Loading active profile: id=%d name=%q model=%d port=%q baud=%d stop=%d audio=%s",
 		p.ID, p.Name, p.Data.RigModel, p.Data.SerialPort,
-		p.Data.BaudRate, p.Data.StopBits)
+		p.Data.BaudRate, p.Data.StopBits, resolveAudioSource(p))
 
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.openRigLocked(uint32(p.Data.RigModel), p.Data.SerialPort, p.Data.BaudRate, p.Data.StopBits)
+	rs.openRigLocked(profileToConnKey(p))
 	rs.capsMu.Lock()
 	rs.applyProfileLocked(p)
 	rs.capsMu.Unlock()
@@ -606,7 +750,13 @@ func (rs *RigService) LoadFallback(model uint32, port string, baudRate, stopBits
 
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.openRigLocked(model, port, baudRate, stopBits)
+	rs.openRigLocked(rigConnKey{
+		model:       model,
+		port:        port,
+		baudRate:    baudRate,
+		stopBits:    stopBits,
+		netTXEnable: true,
+	})
 	rs.capsMu.Lock()
 	rs.applyProfileLocked(nil)
 	rs.capsMu.Unlock()
@@ -620,6 +770,7 @@ func (rs *RigService) Close() {
 		rs.rig.Close()
 		rs.rig = nil
 	}
+	rs.rxOnlyMode = false
 	rs.capsMu.Lock()
 	rs.connected = false
 	rs.rigInfo = ""
@@ -634,4 +785,22 @@ func rigModelName(model uint32) string {
 		}
 	}
 	return ""
+}
+
+func rigModelHasNetAuth(model uint32) bool {
+	for _, r := range hamlib.ListRigs() {
+		if uint32(r.Model) == model {
+			return r.HasNetAuth
+		}
+	}
+	return false
+}
+
+func rigModelSupportsStream(model uint32) bool {
+	for _, r := range hamlib.ListRigs() {
+		if uint32(r.Model) == model {
+			return r.SupportsStream
+		}
+	}
+	return false
 }

@@ -14,8 +14,8 @@ import (
 // WebRTCSession represents a single WebRTC session with bidirectional audio.
 type WebRTCSession struct {
 	pc         *webrtc.PeerConnection
-	capture    *AudioCapture
-	player     *AudioPlayer
+	capture    CaptureSource
+	player     PlaybackSink
 	encoder    *opus.Encoder
 	decoder    *opus.Decoder
 	track      *webrtc.TrackLocalStaticSample
@@ -24,9 +24,31 @@ type WebRTCSession struct {
 	stopOnce   sync.Once
 }
 
-// NewWebRTCSession creates a new WebRTC audio session.
+// NewWebRTCSession creates a new WebRTC audio session backed by local malgo sound devices.
 // captureIdx/playbackIdx < 0 means use default device.
 func NewWebRTCSession(captureIdx, playbackIdx int, sampleRate uint32, iceServers []webrtc.ICEServer) (*WebRTCSession, error) {
+	capture, err := NewAudioCapture(captureIdx, sampleRate)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create audio capture: %w", err)
+	}
+
+	player, err := NewAudioPlayer(playbackIdx, sampleRate)
+	if err != nil {
+		capture.Close()
+		return nil, fmt.Errorf("failed to create audio player: %w", err)
+	}
+
+	session, err := NewWebRTCSessionWithIO(capture, player, sampleRate, iceServers)
+	if err != nil {
+		capture.Close()
+		player.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
+// NewWebRTCSessionWithIO creates a WebRTC audio session using caller-supplied CaptureSource and PlaybackSink.
+func NewWebRTCSessionWithIO(capture CaptureSource, player PlaybackSink, sampleRate uint32, iceServers []webrtc.ICEServer) (*WebRTCSession, error) {
 	enc, err := opus.NewEncoder(int(sampleRate), Channels, opus.AppVoIP)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus encoder: %w", err)
@@ -40,25 +62,12 @@ func NewWebRTCSession(captureIdx, playbackIdx int, sampleRate uint32, iceServers
 		return nil, fmt.Errorf("failed to create opus decoder: %w", err)
 	}
 
-	capture, err := NewAudioCapture(captureIdx, sampleRate)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create audio capture: %w", err)
-	}
-
-	player, err := NewAudioPlayer(playbackIdx, sampleRate)
-	if err != nil {
-		capture.Close()
-		return nil, fmt.Errorf("failed to create audio player: %w", err)
-	}
-
 	config := webrtc.Configuration{
 		ICEServers: iceServers,
 	}
 
 	pc, err := webrtc.NewPeerConnection(config)
 	if err != nil {
-		capture.Close()
-		player.Close()
 		return nil, fmt.Errorf("failed to create peer connection: %w", err)
 	}
 
@@ -73,16 +82,12 @@ func NewWebRTCSession(captureIdx, playbackIdx int, sampleRate uint32, iceServers
 	)
 	if err != nil {
 		pc.Close()
-		capture.Close()
-		player.Close()
 		return nil, fmt.Errorf("failed to create audio track: %w", err)
 	}
 
 	rtpSender, err := pc.AddTrack(track)
 	if err != nil {
 		pc.Close()
-		capture.Close()
-		player.Close()
 		return nil, fmt.Errorf("failed to add track: %w", err)
 	}
 
@@ -255,4 +260,14 @@ func (s *WebRTCSession) Stats() SessionStats {
 		Capture: s.capture.Stats(),
 		Player:  s.player.Stats(),
 	}
+}
+
+// Player returns the underlying PlaybackSink for optional reuse (e.g. recording playback).
+func (s *WebRTCSession) Player() PlaybackSink {
+	return s.player
+}
+
+// SampleRate returns the session audio sample rate in Hz.
+func (s *WebRTCSession) SampleRate() uint32 {
+	return s.sampleRate
 }

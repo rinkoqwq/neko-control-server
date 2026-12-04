@@ -33,10 +33,15 @@ func (p *Player) IsPlaying() bool {
 	return p.playing
 }
 
-// Play starts playback of a WAV file through the specified audio device with PTT control.
-// It reads the WAV header to determine sample rate, creates a temporary AudioPlayer,
-// and manages the PTT lifecycle in a goroutine.
+// Play starts playback of a WAV file through the specified local audio device with PTT control.
 func (p *Player) Play(wavPath string, name string, id int64, playbackIdx int, pttDelayMs int, setPTT func(bool) error) error {
+	return p.PlayWithSink(wavPath, name, id, pttDelayMs, setPTT, func(sampleRate uint32) (audio.PlaybackSink, error) {
+		return audio.NewAudioPlayer(playbackIdx, sampleRate)
+	})
+}
+
+// PlayWithSink starts playback of a WAV file using a caller-provided PlaybackSink factory.
+func (p *Player) PlayWithSink(wavPath string, name string, id int64, pttDelayMs int, setPTT func(bool) error, openSink func(sampleRate uint32) (audio.PlaybackSink, error)) error {
 	p.mu.Lock()
 	if p.playing {
 		p.mu.Unlock()
@@ -70,7 +75,7 @@ func (p *Player) Play(wavPath string, name string, id int64, playbackIdx int, pt
 	}
 
 	// Start playback in goroutine
-	go p.playbackLoop(stopCh, pcmData, sampleRate, name, id, playbackIdx, pttDelayMs, setPTT)
+	go p.playbackLoop(stopCh, pcmData, sampleRate, name, id, pttDelayMs, setPTT, openSink)
 
 	return nil
 }
@@ -95,7 +100,7 @@ func (p *Player) setDone() {
 	p.mu.Unlock()
 }
 
-func (p *Player) playbackLoop(stopCh <-chan struct{}, pcmData []byte, sampleRate uint32, name string, id int64, playbackIdx int, pttDelayMs int, setPTT func(bool) error) {
+func (p *Player) playbackLoop(stopCh <-chan struct{}, pcmData []byte, sampleRate uint32, name string, id int64, pttDelayMs int, setPTT func(bool) error, openSink func(sampleRate uint32) (audio.PlaybackSink, error)) {
 	defer p.setDone()
 
 	// Publish playing state
@@ -113,8 +118,8 @@ func (p *Player) playbackLoop(stopCh <-chan struct{}, pcmData []byte, sampleRate
 		})
 	}()
 
-	// Create temporary AudioPlayer
-	player, err := audio.NewAudioPlayer(playbackIdx, sampleRate)
+	// Open playback sink (local sound card or Hamlib rig TX stream)
+	player, err := openSink(sampleRate)
 	if err != nil {
 		log.Printf("[Recording] Failed to create audio player: %v", err)
 		return
@@ -179,8 +184,12 @@ func (p *Player) playbackLoop(stopCh <-chan struct{}, pcmData []byte, sampleRate
 		time.Sleep(time.Duration(frameDuration) * time.Millisecond)
 	}
 
-	// Wait for buffer to drain (approximate)
-	time.Sleep(100 * time.Millisecond)
+	// Wait for buffer to drain before releasing PTT
+	if drainable, ok := player.(audio.DrainableSink); ok {
+		_ = drainable.Drain(500)
+	} else {
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	log.Printf("[Recording] Playback completed: %s", name)
 }

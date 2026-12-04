@@ -157,7 +157,7 @@ func main() {
 	pollSvc := NewPollService(bus, rigSvc)
 	hubSvc := NewHubService(bus, rigSvc, pollSvc)
 
-	audioSvc := NewAudioService(bus, iceServers)
+	audioSvc := NewAudioService(bus, rigSvc, iceServers)
 	cloudlogSvc := NewCloudlogService(bus)
 	rigctldSvc := NewRigctldService(bus, rigSvc)
 	recordingPlayer := recording.NewPlayer(bus)
@@ -175,11 +175,20 @@ func main() {
 		if sampleRate == 0 {
 			sampleRate = 48000
 		}
-		audioSvc.SetInitialConfig(activeProfile.Data.CaptureDevice, activeProfile.Data.PlaybackDevice, sampleRate)
+		audioSvc.SetInitialConfig(
+			resolveAudioSource(activeProfile),
+			activeProfile.Data.CaptureDevice,
+			activeProfile.Data.PlaybackDevice,
+			sampleRate,
+		)
 		cloudlogSvc.setRadioName(rigModelName(uint32(activeProfile.Data.RigModel)))
 	} else if *model > 0 {
 		rigSvc.LoadFallback(uint32(*model), *port, 0, 0)
-		audioSvc.SetInitialConfig(*captureIdx, *playbackIdx, 48000)
+		fallbackAudioSource := "local"
+		if rigModelSupportsStream(uint32(*model)) {
+			fallbackAudioSource = "rig"
+		}
+		audioSvc.SetInitialConfig(fallbackAudioSource, *captureIdx, *playbackIdx, 48000)
 		cloudlogSvc.setRadioName(rigModelName(uint32(*model)))
 	} else {
 		log.Println("[Profile] No active profile — starting disconnected")
@@ -243,8 +252,6 @@ func main() {
 			}
 			wavPath := recordingStore.FilePath(id)
 
-			playbackIdx := audioSvc.PlaybackIdx()
-
 			pttDelay := 200
 			if p, _ := rigProfileStore.GetActive(); p != nil && p.Data.PlayPTTDelayMs > 0 {
 				pttDelay = p.Data.PlayPTTDelayMs
@@ -260,7 +267,7 @@ func main() {
 				})
 			}
 
-			return recordingPlayer.Play(wavPath, info.Name, info.ID, playbackIdx, pttDelay, setPTT)
+			return recordingPlayer.PlayWithSink(wavPath, info.Name, info.ID, pttDelay, setPTT, audioSvc.OpenRecordingSink)
 		},
 		func() error {
 			recordingPlayer.Stop()

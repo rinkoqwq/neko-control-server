@@ -20,8 +20,8 @@ var WSUpgrader = websocket.Upgrader{
 // WSSession represents a WebSocket-based audio session with Opus encoding.
 type WSSession struct {
 	conn       *websocket.Conn
-	capture    *AudioCapture
-	player     *AudioPlayer
+	capture    CaptureSource
+	player     PlaybackSink
 	encoder    *opus.Encoder
 	decoder    *opus.Decoder
 	sampleRate uint32
@@ -29,8 +29,30 @@ type WSSession struct {
 	stopOnce   sync.Once
 }
 
-// NewWSSession creates a new WebSocket audio session.
+// NewWSSession creates a new WebSocket audio session backed by local malgo sound devices.
 func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int, sampleRate uint32) (*WSSession, error) {
+	capture, err := NewAudioCapture(captureIdx, sampleRate)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create audio capture: %w", err)
+	}
+
+	player, err := NewAudioPlayer(playbackIdx, sampleRate)
+	if err != nil {
+		capture.Close()
+		return nil, fmt.Errorf("failed to create audio player: %w", err)
+	}
+
+	session, err := NewWSSessionWithIO(conn, capture, player, sampleRate)
+	if err != nil {
+		capture.Close()
+		player.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
+// NewWSSessionWithIO creates a WebSocket audio session using caller-supplied CaptureSource and PlaybackSink.
+func NewWSSessionWithIO(conn *websocket.Conn, capture CaptureSource, player PlaybackSink, sampleRate uint32) (*WSSession, error) {
 	enc, err := opus.NewEncoder(int(sampleRate), Channels, opus.AppVoIP)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create opus encoder: %w", err)
@@ -44,17 +66,6 @@ func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int, sampleRate 
 		return nil, fmt.Errorf("failed to create opus decoder: %w", err)
 	}
 
-	capture, err := NewAudioCapture(captureIdx, sampleRate)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create audio capture: %w", err)
-	}
-
-	player, err := NewAudioPlayer(playbackIdx, sampleRate)
-	if err != nil {
-		capture.Close()
-		return nil, fmt.Errorf("failed to create audio player: %w", err)
-	}
-
 	return &WSSession{
 		conn:       conn,
 		capture:    capture,
@@ -64,6 +75,16 @@ func NewWSSession(conn *websocket.Conn, captureIdx, playbackIdx int, sampleRate 
 		sampleRate: sampleRate,
 		stopCh:     make(chan struct{}),
 	}, nil
+}
+
+// Player returns the underlying PlaybackSink for optional reuse (e.g. recording playback).
+func (ws *WSSession) Player() PlaybackSink {
+	return ws.player
+}
+
+// SampleRate returns the session audio sample rate in Hz.
+func (ws *WSSession) SampleRate() uint32 {
+	return ws.sampleRate
 }
 
 // Run starts the bidirectional audio pipeline and blocks until the session ends.

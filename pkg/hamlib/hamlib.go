@@ -22,11 +22,24 @@ typedef struct {
     int model;
     char mfg_name[128];
     char model_name[128];
+    int port_type;
+    int has_net_auth;
+    int supports_stream;
 } rig_list_entry_t;
 
 #define MAX_RIG_ENTRIES 4096
 rig_list_entry_t rig_list_buf[MAX_RIG_ENTRIES];
 int rig_list_count = 0;
+
+static int caps_has_confparam(const struct rig_caps *caps, const char *name) {
+    if (!caps || !caps->cfgparams) return 0;
+    for (int i = 0; caps->cfgparams[i].token != RIG_CONF_END; i++) {
+        if (caps->cfgparams[i].name && strcmp(caps->cfgparams[i].name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static int collect_rig_cb(const struct rig_caps *caps, void *data) {
     (void)data;
@@ -36,6 +49,9 @@ static int collect_rig_cb(const struct rig_caps *caps, void *data) {
         rig_list_buf[rig_list_count].mfg_name[127] = 0;
         strncpy(rig_list_buf[rig_list_count].model_name, caps->model_name, 127);
         rig_list_buf[rig_list_count].model_name[127] = 0;
+        rig_list_buf[rig_list_count].port_type = (int)caps->port_type;
+        rig_list_buf[rig_list_count].has_net_auth = caps_has_confparam(caps, "net_username");
+        rig_list_buf[rig_list_count].supports_stream = (caps->stream_open != NULL) ? 1 : 0;
         rig_list_count++;
     }
     return 1;
@@ -46,9 +62,15 @@ static int do_list_rigs() {
     rig_load_all_backends();
     return rig_list_foreach(collect_rig_cb, NULL);
 }
+
+static int rig_port_type_of(RIG *rig) {
+    if (!rig || !rig->caps) return RIG_PORT_NONE;
+    return (int)rig->caps->port_type;
+}
 */
 import "C"
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -326,6 +348,13 @@ const (
 // Error type
 // ---------------------------------------------------------------------------
 
+const (
+	ErrTimeout = -int(C.RIG_ETIMEOUT)
+	ErrIO      = -int(C.RIG_EIO)
+	ErrProto   = -int(C.RIG_EPROTO)
+	ErrNavail  = -int(C.RIG_ENAVAIL)
+)
+
 type Error struct {
 	Code    int
 	Message string
@@ -333,6 +362,24 @@ type Error struct {
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("hamlib: %s (code %d)", e.Message, e.Code)
+}
+
+// IsTimeout reports whether err is a Hamlib timeout error (-RIG_ETIMEOUT).
+func IsTimeout(err error) bool {
+	var he *Error
+	return errors.As(err, &he) && (he.Code == ErrTimeout || he.Code == -ErrTimeout)
+}
+
+// IsNavail reports whether err is a Hamlib unavailable/closing error (-RIG_ENAVAIL).
+func IsNavail(err error) bool {
+	var he *Error
+	return errors.As(err, &he) && (he.Code == ErrNavail || he.Code == -ErrNavail)
+}
+
+// IsProto reports whether err is a Hamlib protocol error (-RIG_EPROTO).
+func IsProto(err error) bool {
+	var he *Error
+	return errors.As(err, &he) && (he.Code == ErrProto || he.Code == -ErrProto)
 }
 
 func checkError(code C.int) error {
@@ -365,67 +412,184 @@ func Version() string {
 // Rig represents an opened amateur radio transceiver connection.
 type Rig struct {
 	handle *C.RIG
+
+	streamMu sync.Mutex
+	streams  map[*Stream]struct{}
+}
+
+// OpenConfig holds all parameters used to open a rig connection (serial, network, or Icom Network).
+type OpenConfig struct {
+	Model            uint32
+	Port             string // Serial device path or network host/IP
+	BaudRate         int
+	StopBits         int
+	NetUsername      string
+	NetPassword      string
+	NetControlPort   int
+	NetRadioIndex    int // >= 0 selects radio by index; < 0 selects by NetRadioName/model name
+	NetRadioName     string
+	NetSampleRate    int
+	NetTXEnable      *bool // nil defaults to true
+	NetAutoReconnect bool
 }
 
 // Open initializes and opens a connection to a rig with the given model ID.
 func Open(model uint32) (*Rig, error) {
-	handle := C.rig_init(C.rig_model_t(model))
-	if handle == nil {
-		return nil, fmt.Errorf("hamlib: rig_init failed for model %d", model)
-	}
-	if err := checkError(C.rig_open(handle)); err != nil {
-		C.rig_cleanup(handle)
-		return nil, err
-	}
-	return &Rig{handle: handle}, nil
+	return OpenWithConfig(OpenConfig{Model: model})
 }
 
 // OpenWithPort initializes a rig with the given serial/network port and opens it.
 // baudRate and stopBits are optional — pass 0 to use the rig's default values.
 func OpenWithPort(model uint32, port string, baudRate, stopBits int) (*Rig, error) {
-	handle := C.rig_init(C.rig_model_t(model))
+	return OpenWithConfig(OpenConfig{
+		Model:    model,
+		Port:     port,
+		BaudRate: baudRate,
+		StopBits: stopBits,
+	})
+}
+
+// netSampleRateIndex maps Hz to Hamlib Icom Network's net_sample_rate combo index:
+// 0=48000, 1=24000, 2=16000, 3=12000, 4=8000.
+func netSampleRateIndex(hz int) int {
+	switch hz {
+	case 48000:
+		return 0
+	case 24000:
+		return 1
+	case 16000:
+		return 2
+	case 12000:
+		return 3
+	case 8000:
+		return 4
+	default:
+		return 0
+	}
+}
+
+// OpenWithConfig initializes a rig using serial or network configuration and opens it.
+func OpenWithConfig(cfg OpenConfig) (*Rig, error) {
+	handle := C.rig_init(C.rig_model_t(cfg.Model))
 	if handle == nil {
-		return nil, fmt.Errorf("hamlib: rig_init failed for model %d", model)
+		return nil, fmt.Errorf("hamlib: rig_init failed for model %d", cfg.Model)
+	}
+
+	cleanupOnErr := func(err error) (*Rig, error) {
+		C.rig_cleanup(handle)
+		return nil, err
+	}
+
+	lookupToken := func(name string) C.hamlib_token_t {
+		cName := C.CString(name)
+		defer C.free(unsafe.Pointer(cName))
+		return C.rig_token_lookup(handle, cName)
 	}
 
 	setConf := func(name, value string) error {
-		cName := C.CString(name)
-		defer C.free(unsafe.Pointer(cName))
-		tok := C.rig_token_lookup(handle, cName)
+		tok := lookupToken(name)
+		if tok == C.RIG_CONF_END {
+			return fmt.Errorf("unknown conf token %q", name)
+		}
 		cVal := C.CString(value)
 		defer C.free(unsafe.Pointer(cVal))
 		return checkError(C.rig_set_conf(handle, tok, cVal))
 	}
 
-	if err := setConf("rig_pathname", port); err != nil {
-		C.rig_cleanup(handle)
-		return nil, fmt.Errorf("hamlib: set rig_pathname: %w", err)
+	setConfIfSupported := func(name, value string) error {
+		tok := lookupToken(name)
+		if tok == C.RIG_CONF_END {
+			return nil
+		}
+		cVal := C.CString(value)
+		defer C.free(unsafe.Pointer(cVal))
+		return checkError(C.rig_set_conf(handle, tok, cVal))
 	}
-	if baudRate > 0 {
-		if err := setConf("serial_speed", fmt.Sprintf("%d", baudRate)); err != nil {
-			C.rig_cleanup(handle)
-			return nil, fmt.Errorf("hamlib: set serial_speed: %w", err)
+
+	if cfg.Port != "" {
+		if err := setConf("rig_pathname", cfg.Port); err != nil {
+			return cleanupOnErr(fmt.Errorf("hamlib: set rig_pathname: %w", err))
 		}
 	}
-	if stopBits > 0 {
-		if err := setConf("stop_bits", fmt.Sprintf("%d", stopBits)); err != nil {
-			C.rig_cleanup(handle)
-			return nil, fmt.Errorf("hamlib: set stop_bits: %w", err)
+
+	// Only apply serial port settings when the rig backend actually uses a serial port.
+	if C.rig_port_type_of(handle) == C.RIG_PORT_SERIAL {
+		if cfg.BaudRate > 0 {
+			if err := setConf("serial_speed", fmt.Sprintf("%d", cfg.BaudRate)); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set serial_speed: %w", err))
+			}
+		}
+		if cfg.StopBits > 0 {
+			if err := setConf("stop_bits", fmt.Sprintf("%d", cfg.StopBits)); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set stop_bits: %w", err))
+			}
+		}
+	}
+
+	// Network-managed rig parameters (e.g. Icom RS-BA1/LAN Network models).
+	if lookupToken("net_username") != C.RIG_CONF_END {
+		if cfg.NetUsername != "" {
+			if err := setConf("net_username", cfg.NetUsername); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_username: %w", err))
+			}
+		}
+		if cfg.NetPassword != "" {
+			if err := setConf("net_password", cfg.NetPassword); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_password: %w", err))
+			}
+		}
+		if cfg.NetControlPort > 0 {
+			if err := setConfIfSupported("net_control_port", fmt.Sprintf("%d", cfg.NetControlPort)); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_control_port: %w", err))
+			}
+		}
+		if cfg.NetRadioName != "" {
+			if err := setConfIfSupported("net_radio_name", cfg.NetRadioName); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_radio_name: %w", err))
+			}
+			_ = setConfIfSupported("net_radio_index", "-1")
+		} else if cfg.NetRadioIndex >= 0 {
+			if err := setConfIfSupported("net_radio_index", fmt.Sprintf("%d", cfg.NetRadioIndex)); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_radio_index: %w", err))
+			}
+		}
+		if cfg.NetSampleRate > 0 {
+			rateIdx := netSampleRateIndex(cfg.NetSampleRate)
+			if err := setConfIfSupported("net_sample_rate", fmt.Sprintf("%d", rateIdx)); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set net_sample_rate: %w", err))
+			}
+		}
+		txEnable := "1"
+		if cfg.NetTXEnable != nil && !*cfg.NetTXEnable {
+			txEnable = "0"
+		}
+		if err := setConfIfSupported("net_tx_enable", txEnable); err != nil {
+			return cleanupOnErr(fmt.Errorf("hamlib: set net_tx_enable: %w", err))
+		}
+		autoReconn := "0"
+		if cfg.NetAutoReconnect {
+			autoReconn = "1"
+		}
+		if err := setConfIfSupported("net_auto_reconnect", autoReconn); err != nil {
+			return cleanupOnErr(fmt.Errorf("hamlib: set net_auto_reconnect: %w", err))
 		}
 	}
 
 	if err := checkError(C.rig_open(handle)); err != nil {
-		C.rig_cleanup(handle)
-		return nil, err
+		return cleanupOnErr(err)
 	}
-	return &Rig{handle: handle}, nil
+	return &Rig{
+		handle:  handle,
+		streams: make(map[*Stream]struct{}),
+	}, nil
 }
 
-// Close closes the rig connection and releases resources.
+// Close closes any active streams, closes the rig connection, and releases resources.
 func (r *Rig) Close() error {
 	if r.handle == nil {
 		return nil
 	}
+	r.closeAllStreams()
 	err := checkError(C.rig_close(r.handle))
 	C.rig_cleanup(r.handle)
 	r.handle = nil
@@ -1001,9 +1165,31 @@ func (r *Rig) PassbandWide(mode uint64) int64 {
 
 // RigInfo describes a registered Hamlib rig model.
 type RigInfo struct {
-	Model     int    `json:"model"`
-	MfgName   string `json:"mfg_name"`
-	ModelName string `json:"model_name"`
+	Model          int    `json:"model"`
+	MfgName        string `json:"mfg_name"`
+	ModelName      string `json:"model_name"`
+	PortType       string `json:"port_type"`
+	HasNetAuth     bool   `json:"has_net_auth"`
+	SupportsStream bool   `json:"supports_stream"`
+}
+
+func portTypeName(pt C.int) string {
+	switch pt {
+	case C.RIG_PORT_NONE:
+		return "none"
+	case C.RIG_PORT_SERIAL:
+		return "serial"
+	case C.RIG_PORT_NETWORK:
+		return "network"
+	case C.RIG_PORT_UDP_NETWORK:
+		return "udp_network"
+	case C.RIG_PORT_USB:
+		return "usb"
+	case C.RIG_PORT_CUSTOM:
+		return "custom"
+	default:
+		return "other"
+	}
 }
 
 var (
@@ -1021,9 +1207,12 @@ func ListRigs() []RigInfo {
 		for i := 0; i < count; i++ {
 			e := C.rig_list_buf[i]
 			cache[i] = RigInfo{
-				Model:     int(e.model),
-				MfgName:   C.GoString(&e.mfg_name[0]),
-				ModelName: C.GoString(&e.model_name[0]),
+				Model:          int(e.model),
+				MfgName:        C.GoString(&e.mfg_name[0]),
+				ModelName:      C.GoString(&e.model_name[0]),
+				PortType:       portTypeName(e.port_type),
+				HasNetAuth:     e.has_net_auth != 0,
+				SupportsStream: e.supports_stream != 0,
 			}
 		}
 		listRigsCache = cache
@@ -1134,9 +1323,14 @@ func ParseRptrShift(name string) int {
 }
 
 // SendRaw sends raw bytes to the rig and returns the reply.
+// Not supported on backend-managed custom transports (e.g. Icom Network), where
+// Hamlib's rig_send_raw operates on an invalid serial fd (-1) and aborts.
 func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
 	if len(cmd) == 0 {
 		return nil, fmt.Errorf("hamlib: empty raw command")
+	}
+	if C.rig_port_type_of(r.handle) == C.RIG_PORT_CUSTOM {
+		return nil, fmt.Errorf("hamlib: SendRaw is not supported on backend-managed network rigs")
 	}
 	reply := make([]byte, 512)
 	term := C.uchar(0x0a) // LF terminator

@@ -17,9 +17,11 @@ type ProfileChanged struct {
 	ProfileID    int64
 	RigModel     uint32
 	RigModelName string
+	AudioSource  string // "local" | "rig"
 	CaptureIdx   int
 	PlaybackIdx  int
 	SampleRate   uint32
+	Reconnected  bool // true when the rig connection was reopened
 	Disconnected bool // true when profile is nil (rig disconnected)
 }
 

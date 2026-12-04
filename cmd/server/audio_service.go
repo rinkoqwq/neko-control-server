@@ -64,6 +64,8 @@ type iceServerJSON struct {
 // Subscribes to ProfileChanged to update device config.
 type AudioService struct {
 	mu             sync.Mutex
+	rig            *RigService
+	audioSource    string // "local" | "rig"
 	captureIdx     int
 	playbackIdx    int
 	sampleRate     uint32
@@ -73,8 +75,10 @@ type AudioService struct {
 }
 
 // NewAudioService creates the audio service and subscribes to events.
-func NewAudioService(bus *eventbus.Bus, iceServers []webrtc.ICEServer) *AudioService {
+func NewAudioService(bus *eventbus.Bus, rig *RigService, iceServers []webrtc.ICEServer) *AudioService {
 	as := &AudioService{
+		rig:         rig,
+		audioSource: "local",
 		captureIdx:  -1,
 		playbackIdx: -1,
 		sampleRate:  48000,
@@ -88,18 +92,27 @@ func NewAudioService(bus *eventbus.Bus, iceServers []webrtc.ICEServer) *AudioSer
 
 		if e.Disconnected {
 			as.stopAllAudioSessions()
+			as.audioSource = "local"
 			as.captureIdx = -1
 			as.playbackIdx = -1
 			as.sampleRate = 48000
 			return
 		}
 
-		audioChanged := as.captureIdx != e.CaptureIdx ||
+		nextSource := e.AudioSource
+		if nextSource != "rig" {
+			nextSource = "local"
+		}
+
+		audioChanged := as.audioSource != nextSource ||
+			as.captureIdx != e.CaptureIdx ||
 			as.playbackIdx != e.PlaybackIdx ||
-			as.sampleRate != e.SampleRate
+			as.sampleRate != e.SampleRate ||
+			(nextSource == "rig" && e.Reconnected)
 		if audioChanged {
 			as.stopAllAudioSessions()
 		}
+		as.audioSource = nextSource
 		as.captureIdx = e.CaptureIdx
 		as.playbackIdx = e.PlaybackIdx
 		if e.SampleRate > 0 {
@@ -141,14 +154,52 @@ func (as *AudioService) UpdateICEServers(stunURL, turnURL, turnUser, turnPass st
 }
 
 // SetInitialConfig sets the audio device config during init (before events start).
-func (as *AudioService) SetInitialConfig(captureIdx, playbackIdx int, sampleRate uint32) {
+func (as *AudioService) SetInitialConfig(audioSource string, captureIdx, playbackIdx int, sampleRate uint32) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if audioSource == "rig" {
+		as.audioSource = "rig"
+	} else {
+		as.audioSource = "local"
+	}
 	as.captureIdx = captureIdx
 	as.playbackIdx = playbackIdx
 	if sampleRate > 0 {
 		as.sampleRate = sampleRate
 	}
+}
+
+// openSessionIO creates the capture source and playback sink for the current audio source.
+// Must be called WITHOUT holding as.mu to avoid lock-ordering conflicts with RigService.mu.
+func (as *AudioService) openSessionIO(audioSource string, captureIdx, playbackIdx int, sampleRate uint32) (audio.CaptureSource, audio.PlaybackSink, error) {
+	if audioSource == "rig" {
+		if as.rig == nil {
+			return nil, nil, fmt.Errorf("rig service unavailable for rig audio streaming")
+		}
+		rx, tx, err := as.rig.OpenAudioStreams(sampleRate)
+		if err != nil {
+			return nil, nil, err
+		}
+		capture := audio.NewHamlibCapture(rx, sampleRate)
+		var player audio.PlaybackSink
+		if tx != nil {
+			player = audio.NewHamlibPlayer(tx, sampleRate)
+		} else {
+			player = audio.NoopPlayer{}
+		}
+		return capture, player, nil
+	}
+
+	capture, err := audio.NewAudioCapture(captureIdx, sampleRate)
+	if err != nil {
+		return nil, nil, fmt.Errorf("capture: %w", err)
+	}
+	player, err := audio.NewAudioPlayer(playbackIdx, sampleRate)
+	if err != nil {
+		capture.Close()
+		return nil, nil, fmt.Errorf("player: %w", err)
+	}
+	return capture, player, nil
 }
 
 // StopAll stops any active audio sessions.
@@ -210,14 +261,29 @@ func (as *AudioService) HandleOffer(w http.ResponseWriter, r *http.Request) {
 
 	as.mu.Lock()
 	as.stopAllAudioSessions()
+	audioSource := as.audioSource
+	captureIdx := as.captureIdx
+	playbackIdx := as.playbackIdx
+	sampleRate := as.sampleRate
 	iceServers := append([]webrtc.ICEServer(nil), as.iceServers...)
+	as.mu.Unlock()
 
-	session, err := audio.NewWebRTCSession(as.captureIdx, as.playbackIdx, as.sampleRate, iceServers)
+	capture, player, err := as.openSessionIO(audioSource, captureIdx, playbackIdx, sampleRate)
 	if err != nil {
-		as.mu.Unlock()
+		http.Error(w, fmt.Sprintf("Failed to open audio IO: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	session, err := audio.NewWebRTCSessionWithIO(capture, player, sampleRate, iceServers)
+	if err != nil {
+		capture.Close()
+		player.Close()
 		http.Error(w, fmt.Sprintf("Failed to create session: %v", err), http.StatusInternalServerError)
 		return
 	}
+
+	as.mu.Lock()
+	as.stopAllAudioSessions()
 	as.webrtcSession = session
 	as.mu.Unlock()
 
@@ -294,18 +360,34 @@ func (as *AudioService) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	as.mu.Lock()
 	as.stopAllAudioSessions()
+	audioSource := as.audioSource
+	captureIdx := as.captureIdx
+	playbackIdx := as.playbackIdx
+	sampleRate := as.sampleRate
+	as.mu.Unlock()
 
-	wsSession, err := audio.NewWSSession(conn, as.captureIdx, as.playbackIdx, as.sampleRate)
+	capture, player, err := as.openSessionIO(audioSource, captureIdx, playbackIdx, sampleRate)
 	if err != nil {
-		as.mu.Unlock()
+		log.Printf("[WS-Audio] Failed to open audio IO: %v", err)
+		conn.Close()
+		return
+	}
+
+	wsSession, err := audio.NewWSSessionWithIO(conn, capture, player, sampleRate)
+	if err != nil {
+		capture.Close()
+		player.Close()
 		log.Printf("[WS-Audio] Failed to create session: %v", err)
 		conn.Close()
 		return
 	}
+
+	as.mu.Lock()
+	as.stopAllAudioSessions()
 	as.wsAudioSession = wsSession
 	as.mu.Unlock()
 
-	log.Println("[WS-Audio] Client connected")
+	log.Printf("[WS-Audio] Client connected (source=%s rate=%d)", audioSource, sampleRate)
 
 	// Run blocks until connection closes
 	wsSession.Run()
@@ -317,6 +399,43 @@ func (as *AudioService) HandleWS(w http.ResponseWriter, r *http.Request) {
 	as.mu.Unlock()
 
 	log.Println("[WS-Audio] Client disconnected")
+}
+
+// OpenRecordingSink returns a PlaybackSink for transmitting a voice recording.
+// When AudioSource is "rig", it borrows the active session's Hamlib TX player if the sample rate matches,
+// or opens a temporary Hamlib TX stream otherwise. When "local", it opens the configured local playback device.
+func (as *AudioService) OpenRecordingSink(sampleRate uint32) (audio.PlaybackSink, error) {
+	as.mu.Lock()
+	audioSource := as.audioSource
+	playbackIdx := as.playbackIdx
+	if audioSource == "rig" {
+		if as.webrtcSession != nil && as.webrtcSession.SampleRate() == sampleRate {
+			if hp, ok := as.webrtcSession.Player().(*audio.HamlibPlayer); ok {
+				as.mu.Unlock()
+				return audio.BorrowedSink{Sink: hp}, nil
+			}
+		}
+		if as.wsAudioSession != nil && as.wsAudioSession.SampleRate() == sampleRate {
+			if hp, ok := as.wsAudioSession.Player().(*audio.HamlibPlayer); ok {
+				as.mu.Unlock()
+				return audio.BorrowedSink{Sink: hp}, nil
+			}
+		}
+	}
+	as.mu.Unlock()
+
+	if audioSource == "rig" {
+		if as.rig == nil {
+			return nil, fmt.Errorf("rig service unavailable for rig TX stream")
+		}
+		tx, err := as.rig.OpenAudioTXStream(sampleRate)
+		if err != nil {
+			return nil, err
+		}
+		return audio.NewHamlibPlayer(tx, sampleRate), nil
+	}
+
+	return audio.NewAudioPlayer(playbackIdx, sampleRate)
 }
 
 // PlaybackIdx returns the current playback device index.
