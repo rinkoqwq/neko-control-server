@@ -5,13 +5,53 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/pion/webrtc/v4"
 
 	"go-rig-control/pkg/audio"
 	"go-rig-control/pkg/eventbus"
+	"go-rig-control/pkg/settingstore"
 )
+
+// buildICEServers constructs Pion WebRTC ICE server entries from STUN/TURN settings.
+func buildICEServers(stunURL, turnURL, turnUser, turnPass string) []webrtc.ICEServer {
+	var servers []webrtc.ICEServer
+	if u := strings.TrimSpace(stunURL); u != "" {
+		servers = append(servers, webrtc.ICEServer{
+			URLs: []string{u},
+		})
+	}
+	if u := strings.TrimSpace(turnURL); u != "" {
+		srv := webrtc.ICEServer{
+			URLs: []string{u},
+		}
+		if user := strings.TrimSpace(turnUser); user != "" {
+			srv.Username = user
+			srv.Credential = turnPass
+			srv.CredentialType = webrtc.ICECredentialTypePassword
+		}
+		servers = append(servers, srv)
+	}
+	return servers
+}
+
+func iceServersEqual(a, b []webrtc.ICEServer) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !slices.Equal(a[i].URLs, b[i].URLs) ||
+			a[i].Username != b[i].Username ||
+			a[i].Credential != b[i].Credential ||
+			a[i].CredentialType != b[i].CredentialType {
+			return false
+		}
+	}
+	return true
+}
 
 // iceServerJSON is the JSON-friendly representation sent to the browser.
 type iceServerJSON struct {
@@ -67,7 +107,37 @@ func NewAudioService(bus *eventbus.Bus, iceServers []webrtc.ICEServer) *AudioSer
 		}
 	})
 
+	// Subscribe: update ICE servers when app settings change
+	eventbus.Subscribe(bus, func(e eventbus.SettingsChanged) {
+		if s, ok := e.Settings.(settingstore.Settings); ok {
+			as.UpdateICEServers(s.StunURL, s.TurnURL, s.TurnUser, s.TurnPass)
+		}
+	})
+
 	return as
+}
+
+// UpdateICEServers dynamically updates the STUN/TURN configuration for subsequent WebRTC sessions.
+func (as *AudioService) UpdateICEServers(stunURL, turnURL, turnUser, turnPass string) {
+	next := buildICEServers(stunURL, turnURL, turnUser, turnPass)
+
+	as.mu.Lock()
+	if iceServersEqual(as.iceServers, next) {
+		as.mu.Unlock()
+		return
+	}
+	as.iceServers = next
+	as.mu.Unlock()
+
+	if len(next) == 0 {
+		log.Println("[Audio] Updated ICE servers: none")
+		return
+	}
+	var urls []string
+	for _, s := range next {
+		urls = append(urls, s.URLs...)
+	}
+	log.Printf("[Audio] Updated ICE servers: %v", urls)
 }
 
 // SetInitialConfig sets the audio device config during init (before events start).
@@ -103,8 +173,12 @@ func (as *AudioService) stopAllAudioSessions() {
 
 // HandleConfig handles GET /audio/config.
 func (as *AudioService) HandleConfig(w http.ResponseWriter, r *http.Request) {
-	var jsServers []iceServerJSON
-	for _, srv := range as.iceServers {
+	as.mu.Lock()
+	iceServers := append([]webrtc.ICEServer(nil), as.iceServers...)
+	as.mu.Unlock()
+
+	jsServers := make([]iceServerJSON, 0, len(iceServers))
+	for _, srv := range iceServers {
 		js := iceServerJSON{URLs: srv.URLs}
 		if srv.Username != "" {
 			js.Username = srv.Username
@@ -136,8 +210,9 @@ func (as *AudioService) HandleOffer(w http.ResponseWriter, r *http.Request) {
 
 	as.mu.Lock()
 	as.stopAllAudioSessions()
+	iceServers := append([]webrtc.ICEServer(nil), as.iceServers...)
 
-	session, err := audio.NewWebRTCSession(as.captureIdx, as.playbackIdx, as.sampleRate, as.iceServers)
+	session, err := audio.NewWebRTCSession(as.captureIdx, as.playbackIdx, as.sampleRate, iceServers)
 	if err != nil {
 		as.mu.Unlock()
 		http.Error(w, fmt.Sprintf("Failed to create session: %v", err), http.StatusInternalServerError)

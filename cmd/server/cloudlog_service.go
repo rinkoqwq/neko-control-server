@@ -65,10 +65,18 @@ func NewCloudlogService(bus *eventbus.Bus) *CloudlogService {
 
 // UpdateSettings updates the Cloudlog connection settings.
 func (cs *CloudlogService) UpdateSettings(s settingstore.Settings) {
+	url := strings.TrimRight(s.CloudlogURL, "/")
+
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.enabled == s.CloudlogEnabled &&
+		cs.url == url &&
+		cs.apiKey == s.CloudlogAPIKey &&
+		cs.stationID == s.CloudlogStationID {
+		return
+	}
 	cs.enabled = s.CloudlogEnabled
-	cs.url = strings.TrimRight(s.CloudlogURL, "/")
+	cs.url = url
 	cs.apiKey = s.CloudlogAPIKey
 	cs.stationID = s.CloudlogStationID
 	cs.lastFreq = 0

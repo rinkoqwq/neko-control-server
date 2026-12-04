@@ -1,12 +1,14 @@
 package main
 
 import (
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
+	"go-rig-control/pkg/settingstore"
 )
 
 // outMsg is the wrapper sent to the frontend.
@@ -28,6 +30,13 @@ type PollService struct {
 	pollMu sync.Mutex
 	pttOn  atomic.Bool
 
+	intervalMu      sync.Mutex
+	quickMs         int
+	slowMs          int
+	started         bool
+	quickIntervalCh chan time.Duration
+	slowIntervalCh  chan time.Duration
+
 	schedMu    sync.Mutex
 	quickTimer *time.Timer
 
@@ -35,23 +44,66 @@ type PollService struct {
 	stopOnce sync.Once
 }
 
-// NewPollService creates a new poll service.
+// NewPollService creates a new poll service and subscribes to settings updates.
 func NewPollService(bus *eventbus.Bus, rig *RigService) *PollService {
-	return &PollService{
-		bus:    bus,
-		rig:    rig,
-		stopCh: make(chan struct{}),
+	ps := &PollService{
+		bus:             bus,
+		rig:             rig,
+		quickMs:         1000,
+		slowMs:          5000,
+		quickIntervalCh: make(chan time.Duration, 1),
+		slowIntervalCh:  make(chan time.Duration, 1),
+		stopCh:          make(chan struct{}),
+	}
+
+	eventbus.Subscribe(bus, func(e eventbus.SettingsChanged) {
+		if s, ok := e.Settings.(settingstore.Settings); ok {
+			ps.UpdateIntervals(s.QuickPollMs, s.SlowPollMs)
+		}
+	})
+
+	return ps
+}
+
+func normalizePollIntervals(quickMs, slowMs int) (int, int) {
+	if quickMs <= 0 {
+		quickMs = 1000
+	} else if quickMs < 50 {
+		quickMs = 50
+	}
+	if slowMs <= 0 {
+		slowMs = 5000
+	} else if slowMs < 50 {
+		slowMs = 50
+	}
+	return quickMs, slowMs
+}
+
+func sendLatestDuration(ch chan time.Duration, d time.Duration) {
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- d:
+	default:
 	}
 }
 
 // Start launches the two polling goroutines.
 func (ps *PollService) Start(quickMs, slowMs int) {
-	if quickMs <= 0 {
-		quickMs = 1000
+	quickMs, slowMs = normalizePollIntervals(quickMs, slowMs)
+
+	ps.intervalMu.Lock()
+	if ps.started {
+		ps.intervalMu.Unlock()
+		ps.UpdateIntervals(quickMs, slowMs)
+		return
 	}
-	if slowMs <= 0 {
-		slowMs = 5000
-	}
+	ps.quickMs = quickMs
+	ps.slowMs = slowMs
+	ps.started = true
+	ps.intervalMu.Unlock()
 
 	go func() {
 		ticker := time.NewTicker(time.Duration(quickMs) * time.Millisecond)
@@ -60,6 +112,8 @@ func (ps *PollService) Start(quickMs, slowMs int) {
 			select {
 			case <-ps.stopCh:
 				return
+			case d := <-ps.quickIntervalCh:
+				ticker.Reset(d)
 			case <-ticker.C:
 				ps.PollQuick()
 			}
@@ -73,11 +127,39 @@ func (ps *PollService) Start(quickMs, slowMs int) {
 			select {
 			case <-ps.stopCh:
 				return
+			case d := <-ps.slowIntervalCh:
+				ticker.Reset(d)
 			case <-ticker.C:
 				ps.PollFull()
 			}
 		}
 	}()
+}
+
+// UpdateIntervals dynamically updates quick and slow polling intervals if changed.
+func (ps *PollService) UpdateIntervals(quickMs, slowMs int) {
+	quickMs, slowMs = normalizePollIntervals(quickMs, slowMs)
+
+	ps.intervalMu.Lock()
+	quickChanged := ps.quickMs != quickMs
+	slowChanged := ps.slowMs != slowMs
+	ps.quickMs = quickMs
+	ps.slowMs = slowMs
+	started := ps.started
+	ps.intervalMu.Unlock()
+
+	if !quickChanged && !slowChanged {
+		return
+	}
+	if started {
+		if quickChanged {
+			sendLatestDuration(ps.quickIntervalCh, time.Duration(quickMs)*time.Millisecond)
+		}
+		if slowChanged {
+			sendLatestDuration(ps.slowIntervalCh, time.Duration(slowMs)*time.Millisecond)
+		}
+		log.Printf("[Poll] Updated intervals: quick=%dms slow=%dms", quickMs, slowMs)
+	}
 }
 
 // Stop halts all background polling tickers and any pending debounced poll.

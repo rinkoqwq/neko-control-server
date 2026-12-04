@@ -28,7 +28,7 @@ func TestRigServiceConcurrencyAndReconnectSafety(t *testing.T) {
 	pollSvc.Start(20, 40)
 	defer pollSvc.Stop()
 
-	rigctldSvc := NewRigctldService(rigSvc)
+	rigctldSvc := NewRigctldService(bus, rigSvc)
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})

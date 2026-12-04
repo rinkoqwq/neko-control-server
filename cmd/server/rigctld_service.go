@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync"
 
+	"go-rig-control/pkg/eventbus"
 	"go-rig-control/pkg/hamlib"
+	"go-rig-control/pkg/settingstore"
 )
 
 // RigctldService provides a rigctld-compatible TCP server.
@@ -18,27 +20,105 @@ import (
 type RigctldService struct {
 	rig *RigService
 
-	mu sync.Mutex
-	ln net.Listener
+	mu      sync.Mutex
+	enabled bool
+	addr    string
+	ln      net.Listener
+	conns   map[net.Conn]struct{}
 }
 
-// NewRigctldService creates the rigctld service.
-func NewRigctldService(rig *RigService) *RigctldService {
-	return &RigctldService{rig: rig}
+// NewRigctldService creates the rigctld service and subscribes to settings updates.
+func NewRigctldService(bus *eventbus.Bus, rig *RigService) *RigctldService {
+	rs := &RigctldService{
+		rig:   rig,
+		conns: make(map[net.Conn]struct{}),
+	}
+	if bus != nil {
+		eventbus.Subscribe(bus, func(e eventbus.SettingsChanged) {
+			if s, ok := e.Settings.(settingstore.Settings); ok {
+				rs.ApplySettings(s.RigctldEnabled, s.RigctldAddr)
+			}
+		})
+	}
+	return rs
 }
 
-// Start launches the TCP server (blocking — call from a goroutine).
-func (rs *RigctldService) Start(addr string) {
+// ApplySettings starts, stops, or restarts the rigctld TCP server based on settings.
+// No-op if the effective enabled state and listen address have not changed.
+func (rs *RigctldService) ApplySettings(enabled bool, addr string) {
+	addr = strings.TrimSpace(addr)
+	if !enabled || addr == "" {
+		enabled = false
+		addr = ""
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+
+	if !enabled && !rs.enabled && rs.ln == nil {
+		return
+	}
+	if enabled && rs.enabled && rs.addr == addr && rs.ln != nil {
+		return
+	}
+
+	wasRunning := rs.ln != nil
+	rs.stopLocked()
+
+	if !enabled {
+		if wasRunning {
+			log.Println("[rigctld] Stopped")
+		}
+		return
+	}
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Printf("[rigctld] Failed to listen on %s: %v", addr, err)
 		return
 	}
-	rs.mu.Lock()
-	rs.ln = ln
-	rs.mu.Unlock()
 
-	log.Printf("[rigctld] Listening on %s", addr)
+	rs.ln = ln
+	rs.enabled = true
+	rs.addr = addr
+	log.Printf("[rigctld] Listening on %s", ln.Addr().String())
+	go rs.serve(ln)
+}
+
+// Start launches the TCP server on addr.
+func (rs *RigctldService) Start(addr string) {
+	rs.ApplySettings(addr != "", addr)
+}
+
+// Stop closes the rigctld TCP listener and any active client connections.
+func (rs *RigctldService) Stop() {
+	rs.ApplySettings(false, "")
+}
+
+// ListenAddr returns the actual bound address (useful when listening on ":0"), or "" if stopped.
+func (rs *RigctldService) ListenAddr() string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.ln == nil {
+		return ""
+	}
+	return rs.ln.Addr().String()
+}
+
+func (rs *RigctldService) stopLocked() {
+	if rs.ln != nil {
+		rs.ln.Close()
+		rs.ln = nil
+	}
+	for conn := range rs.conns {
+		conn.Close()
+		delete(rs.conns, conn)
+	}
+	rs.enabled = false
+	rs.addr = ""
+}
+
+func (rs *RigctldService) serve(ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -48,23 +128,25 @@ func (rs *RigctldService) Start(addr string) {
 			log.Printf("[rigctld] Accept error: %v", err)
 			continue
 		}
+		rs.mu.Lock()
+		if rs.ln != ln {
+			rs.mu.Unlock()
+			conn.Close()
+			return
+		}
+		rs.conns[conn] = struct{}{}
+		rs.mu.Unlock()
 		go rs.handleConn(conn)
 	}
 }
 
-// Stop closes the rigctld TCP listener if active.
-func (rs *RigctldService) Stop() {
-	rs.mu.Lock()
-	ln := rs.ln
-	rs.ln = nil
-	rs.mu.Unlock()
-	if ln != nil {
-		ln.Close()
-	}
-}
-
 func (rs *RigctldService) handleConn(conn net.Conn) {
-	defer conn.Close()
+	defer func() {
+		rs.mu.Lock()
+		delete(rs.conns, conn)
+		rs.mu.Unlock()
+		conn.Close()
+	}()
 	addr := conn.RemoteAddr().String()
 	log.Printf("[rigctld] Client connected: %s", addr)
 	defer log.Printf("[rigctld] Client disconnected: %s", addr)

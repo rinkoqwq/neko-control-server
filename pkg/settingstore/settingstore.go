@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -40,10 +42,34 @@ func Defaults() Settings {
 	return Settings{
 		RigctldEnabled: true,
 		RigctldAddr:    ":4532",
-		StunURL:     "stun:stun.cloudflare.com:3478",
-		QuickPollMs: 1000,
-		SlowPollMs:  5000,
+		StunURL:        "stun:stun.cloudflare.com:3478",
+		QuickPollMs:    1000,
+		SlowPollMs:     5000,
 	}
+}
+
+// Normalize applies safe defaults and trims whitespace on user-provided settings.
+func (s Settings) Normalize() Settings {
+	def := Defaults()
+	s.RigctldAddr = strings.TrimSpace(s.RigctldAddr)
+	s.StunURL = strings.TrimSpace(s.StunURL)
+	s.TurnURL = strings.TrimSpace(s.TurnURL)
+	s.TurnUser = strings.TrimSpace(s.TurnUser)
+	s.CloudlogURL = strings.TrimSpace(s.CloudlogURL)
+	s.CloudlogAPIKey = strings.TrimSpace(s.CloudlogAPIKey)
+	s.CloudlogStationID = strings.TrimSpace(s.CloudlogStationID)
+
+	if s.QuickPollMs <= 0 {
+		s.QuickPollMs = def.QuickPollMs
+	} else if s.QuickPollMs < 50 {
+		s.QuickPollMs = 50
+	}
+	if s.SlowPollMs <= 0 {
+		s.SlowPollMs = def.SlowPollMs
+	} else if s.SlowPollMs < 100 {
+		s.SlowPollMs = 100
+	}
+	return s
 }
 
 type Store struct {
@@ -70,11 +96,15 @@ func (s *Store) Get() Settings {
 		return Defaults()
 	}
 	st := Defaults()
-	json.Unmarshal([]byte(raw), &st)
-	return st
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		log.Printf("[Settings] Failed to parse stored settings, using defaults: %v", err)
+		return Defaults()
+	}
+	return st.Normalize()
 }
 
 func (s *Store) Set(st Settings) error {
+	st = st.Normalize()
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -98,13 +128,14 @@ func (s *Store) RegisterRoutes(mux *http.ServeMux, onSave func(Settings)) {
 			json.NewEncoder(w).Encode(st)
 
 		case http.MethodPost:
-			var st Settings
+			st := Defaults()
 			if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON"})
 				return
 			}
+			st = st.Normalize()
 			if err := s.Set(st); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)

@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pion/webrtc/v4"
 	_ "modernc.org/sqlite"
 
 	"go-rig-control/pkg/audio"
@@ -56,6 +55,11 @@ func main() {
 
 	flag.Parse()
 
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
 	// List audio devices mode
 	if *listDevices {
 		if err := audio.ListDevices(); err != nil {
@@ -65,25 +69,6 @@ func main() {
 	}
 
 	hamlib.SetDebugLevel(*debug)
-
-	// Build ICE servers
-	var iceServers []webrtc.ICEServer
-	if *stunURL != "" {
-		iceServers = append(iceServers, webrtc.ICEServer{
-			URLs: []string{*stunURL},
-		})
-	}
-	if *turnURL != "" {
-		iceServers = append(iceServers, webrtc.ICEServer{
-			URLs:           []string{*turnURL},
-			Username:       *turnUser,
-			Credential:     *turnPass,
-			CredentialType: webrtc.ICECredentialTypePassword,
-		})
-	}
-	for _, s := range iceServers {
-		log.Printf("ICE server: %v", s.URLs)
-	}
 
 	// -----------------------------------------------------------------------
 	// Storage layer
@@ -116,7 +101,41 @@ func main() {
 		log.Fatalf("Failed to init recording store: %v", err)
 	}
 
-	// ---
+	// Merge persisted AppSettings with any explicitly passed CLI flags.
+	effectiveSettings := appSettings.Get()
+	if explicitFlags["quick-poll"] {
+		effectiveSettings.QuickPollMs = *quickMs
+	}
+	if explicitFlags["slow-poll"] {
+		effectiveSettings.SlowPollMs = *slowMs
+	}
+	if explicitFlags["stun"] {
+		effectiveSettings.StunURL = *stunURL
+	}
+	if explicitFlags["turn-url"] {
+		effectiveSettings.TurnURL = *turnURL
+	}
+	if explicitFlags["turn-user"] {
+		effectiveSettings.TurnUser = *turnUser
+	}
+	if explicitFlags["turn-pass"] {
+		effectiveSettings.TurnPass = *turnPass
+	}
+	if explicitFlags["rigctld"] {
+		effectiveSettings.RigctldEnabled = *rigctldAddr != ""
+		effectiveSettings.RigctldAddr = *rigctldAddr
+	}
+	effectiveSettings = effectiveSettings.Normalize()
+
+	iceServers := buildICEServers(
+		effectiveSettings.StunURL,
+		effectiveSettings.TurnURL,
+		effectiveSettings.TurnUser,
+		effectiveSettings.TurnPass,
+	)
+	for _, s := range iceServers {
+		log.Printf("ICE server: %v", s.URLs)
+	}
 
 	// -----------------------------------------------------------------------
 	// Event bus — the backbone connecting all services
@@ -136,15 +155,15 @@ func main() {
 
 	audioSvc := NewAudioService(bus, iceServers)
 	cloudlogSvc := NewCloudlogService(bus)
-	rigctldSvc := NewRigctldService(rigSvc)
+	rigctldSvc := NewRigctldService(bus, rigSvc)
 	recordingPlayer := recording.NewPlayer(bus)
 
 	// -----------------------------------------------------------------------
 	// Load initial state
 	// -----------------------------------------------------------------------
 
-	// Initialize cloudlog with saved settings
-	cloudlogSvc.UpdateSettings(appSettings.Get())
+	// Initialize cloudlog with effective settings
+	cloudlogSvc.UpdateSettings(effectiveSettings)
 
 	if activeProfile, err := rigProfileStore.GetActive(); err == nil && activeProfile != nil {
 		rigSvc.LoadProfile(activeProfile)
@@ -168,7 +187,7 @@ func main() {
 	// Start pollers
 	// -----------------------------------------------------------------------
 
-	pollSvc.Start(*quickMs, *slowMs)
+	pollSvc.Start(effectiveSettings.QuickPollMs, effectiveSettings.SlowPollMs)
 
 	// -----------------------------------------------------------------------
 	// HTTP routes — rig control (WebSocket)
@@ -265,9 +284,7 @@ func main() {
 	// rigctld-compatible TCP server
 	// -----------------------------------------------------------------------
 
-	if *rigctldAddr != "" {
-		go rigctldSvc.Start(*rigctldAddr)
-	}
+	rigctldSvc.ApplySettings(effectiveSettings.RigctldEnabled, effectiveSettings.RigctldAddr)
 
 	// -----------------------------------------------------------------------
 	// Static files
@@ -297,7 +314,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("Listening on %s (quick %dms, slow %dms, static from %s)", *listen, *quickMs, *slowMs, *staticDir)
+	log.Printf("Listening on %s (quick %dms, slow %dms, static from %s)", *listen, effectiveSettings.QuickPollMs, effectiveSettings.SlowPollMs, *staticDir)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP server error: %v", err)
 	}
