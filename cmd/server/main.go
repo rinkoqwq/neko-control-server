@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"flag"
@@ -30,6 +31,7 @@ import (
 	"go-rig-control/pkg/recording"
 	"go-rig-control/pkg/rigprofile"
 	"go-rig-control/pkg/settingstore"
+	"go-rig-control/pkg/tlscert"
 )
 
 func main() {
@@ -46,6 +48,8 @@ func main() {
 	dbPath := flag.String("db", "neko.db", "Path to SQLite database")
 	rigctldAddr := flag.String("rigctld", ":4532", "rigctld TCP listen address (empty to disable)")
 	recordingDir := flag.String("recording-dir", "./data/recordings", "Path to recording storage")
+	tlsListen := flag.String("tls-listen", ":8443", "HTTPS listen address (empty to disable)")
+	tlsDir := flag.String("tls-dir", "./data/tls", "Directory for the TLS certificate and key")
 
 	// Fallback flags: used when no active profile exists
 	model := flag.Uint("model", 0, "Hamlib rig model ID (fallback when no profile)")
@@ -293,6 +297,36 @@ func main() {
 	http.Handle("/", http.FileServer(http.Dir(*staticDir)))
 
 	// -----------------------------------------------------------------------
+	// HTTPS (optional; self-signed certificate is created when none is saved)
+	// -----------------------------------------------------------------------
+
+	var tlsSrv *http.Server
+	if *tlsListen != "" {
+		tlsMgr, err := tlscert.Open(*tlsDir)
+		if err != nil {
+			log.Fatalf("TLS setup failed: %v", err)
+		}
+		tlsMgr.SetListen(*listen, *tlsListen)
+		tlsMgr.Register(http.DefaultServeMux)
+		st := tlsMgr.Status()
+		log.Printf("This computer: %s", st.LocalURL)
+		for _, u := range st.LANURLs {
+			log.Printf("Other devices: %s", u)
+		}
+		tlsSrv = &http.Server{
+			Addr:    *tlsListen,
+			Handler: http.DefaultServeMux,
+			TLSConfig: &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: tlsMgr.GetCertificate,
+			},
+		}
+	} else {
+		tlscert.RegisterDisabled(http.DefaultServeMux, *listen)
+		log.Printf("HTTPS disabled")
+	}
+
+	// -----------------------------------------------------------------------
 	// Graceful shutdown
 	// -----------------------------------------------------------------------
 
@@ -309,10 +343,23 @@ func main() {
 		log.Println("Shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if tlsSrv != nil {
+			if err := tlsSrv.Shutdown(shutdownCtx); err != nil {
+				log.Printf("HTTPS server shutdown error: %v", err)
+			}
+		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("HTTP server shutdown error: %v", err)
 		}
 	}()
+
+	if tlsSrv != nil {
+		go func() {
+			if err := tlsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("HTTPS server error: %v", err)
+			}
+		}()
+	}
 
 	log.Printf("Listening on %s (quick %dms, slow %dms, static from %s)", *listen, effectiveSettings.QuickPollMs, effectiveSettings.SlowPollMs, *staticDir)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
