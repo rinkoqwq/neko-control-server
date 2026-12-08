@@ -214,7 +214,15 @@ func (h *Hub) SetSource(src Source) {
 	}
 
 	h.mu.Lock()
+	if prevObs, ok := h.source.(StateObservable); ok {
+		prevObs.SetStateObserver(nil)
+	}
 	h.source = src
+	if obs, ok := src.(StateObservable); ok {
+		obs.SetStateObserver(func(st SourceState) {
+			h.broadcastState(st)
+		})
+	}
 	h.lastBins = 0
 	h.fpsEMA = 0
 	h.lastFrameAt = time.Time{}
@@ -387,6 +395,10 @@ func (h *Hub) handleControl(sender *wsClient, cmd ControlCmd) {
 		return
 	}
 
+	h.broadcastState(state)
+}
+
+func (h *Hub) broadcastState(state SourceState) {
 	h.mu.Lock()
 	clients := h.snapshotClientsLocked()
 	h.mu.Unlock()

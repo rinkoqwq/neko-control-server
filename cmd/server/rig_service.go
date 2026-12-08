@@ -149,7 +149,9 @@ func profileToConnKey(p *rigprofile.Profile) rigConnKey {
 	}
 	model := uint32(p.Data.RigModel)
 	specMode := strings.ToLower(strings.TrimSpace(p.Data.SpectrumSource))
-	enableAsync := rigModelSupportsSerialSpectrum(model) && specMode != "none" && specMode != "off" && specMode != "disabled" && specMode != "mock"
+	enableAsync := rigModelSupportsSerialSpectrum(model) &&
+		specMode != "none" && specMode != "off" && specMode != "disabled" &&
+		specMode != "mock" && specMode != "yaesu-esp32" && specMode != "yaesu_esp32" && specMode != "esp32"
 	return rigConnKey{
 		model:            model,
 		port:             strings.TrimSpace(p.Data.SerialPort),
@@ -552,12 +554,12 @@ func (rs *RigService) applyProfileLocked(p *rigprofile.Profile) {
 		rs.funcs = rs.allFuncCaps
 		rs.levels = rs.allLevelCaps
 		rs.activeProfileID = 0
-		rs.spectrumAvailable = resolveSpectrumSource("auto", rs.connected && rs.rigSupportsSpectrum) != "none"
+		rs.spectrumAvailable = resolveSpectrumSource("auto", rs.connected && rs.rigSupportsSpectrum, "") != "none"
 		return
 	}
 
 	rs.activeProfileID = p.ID
-	rs.spectrumAvailable = resolveSpectrumSource(p.Data.SpectrumSource, rs.connected && rs.rigSupportsSpectrum) != "none"
+	rs.spectrumAvailable = resolveSpectrumSource(p.Data.SpectrumSource, rs.connected && rs.rigSupportsSpectrum, p.Data.SpectrumPort) != "none"
 
 	funcSet := make(map[string]bool, len(p.Data.Funcs))
 	for _, name := range p.Data.Funcs {

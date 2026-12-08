@@ -85,3 +85,9 @@ type PTTListener interface {
 type FreqListener interface {
 	OnFreq(freqHz float64)
 }
+
+// StateObservable is optionally implemented by sources that push asynchronous state changes
+// (e.g. front-panel knob adjustments polled from CAT).
+type StateObservable interface {
+	SetStateObserver(fn func(SourceState))
+}

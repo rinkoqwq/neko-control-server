@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 
 	"go.bug.st/serial/enumerator"
 
@@ -41,14 +44,33 @@ func handleDevicesAudio(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleDevicesSerial returns the list of available serial ports.
+// On Linux, stable /dev/serial/by-id/* symlinks are appended alongside raw /dev/tty* names.
 func handleDevicesSerial(w http.ResponseWriter, r *http.Request) {
-	detailed, err := enumerator.GetDetailedPortsList()
+	seen := make(map[string]bool)
 	var ports []string
-	if err == nil {
+
+	if detailed, err := enumerator.GetDetailedPortsList(); err == nil {
 		for _, p := range detailed {
-			ports = append(ports, p.Name)
+			if p.Name != "" && !seen[p.Name] {
+				seen[p.Name] = true
+				ports = append(ports, p.Name)
+			}
 		}
 	}
+
+	if entries, err := os.ReadDir("/dev/serial/by-id"); err == nil {
+		var byID []string
+		for _, e := range entries {
+			full := filepath.Join("/dev/serial/by-id", e.Name())
+			if !seen[full] {
+				seen[full] = true
+				byID = append(byID, full)
+			}
+		}
+		sort.Strings(byID)
+		ports = append(ports, byID...)
+	}
+
 	if ports == nil {
 		ports = []string{}
 	}

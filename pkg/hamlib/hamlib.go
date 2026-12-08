@@ -1352,10 +1352,15 @@ func ParseRptrShift(name string) int {
 	return int(C.rig_parse_rptr_shift(cName))
 }
 
-// SendRaw sends raw bytes to the rig and returns the reply.
+// SendRaw sends raw bytes to the rig and returns the reply terminated by LF (0x0a).
 // Not supported on backend-managed custom transports (e.g. Icom Network), where
 // Hamlib's rig_send_raw operates on an invalid serial fd (-1) and aborts.
 func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
+	return r.SendRawWithTerm(cmd, 0x0a)
+}
+
+// SendRawWithTerm sends raw bytes to the rig and reads a reply terminated by term (e.g. ';' for Yaesu/Kenwood).
+func (r *Rig) SendRawWithTerm(cmd []byte, term byte) ([]byte, error) {
 	if len(cmd) == 0 {
 		return nil, fmt.Errorf("hamlib: empty raw command")
 	}
@@ -1363,20 +1368,39 @@ func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
 		return nil, fmt.Errorf("hamlib: SendRaw is not supported on backend-managed network rigs")
 	}
 	reply := make([]byte, 512)
-	term := C.uchar(0x0a) // LF terminator
+	cTerm := C.uchar(term)
 	rc := C.rig_send_raw(r.handle,
 		(*C.uchar)(unsafe.Pointer(&cmd[0])), C.int(len(cmd)),
 		(*C.uchar)(unsafe.Pointer(&reply[0])), C.int(len(reply)),
-		&term)
-	if err := checkError(rc); err != nil {
-		return nil, err
+		&cTerm)
+	if rc < 0 {
+		return nil, checkError(rc)
 	}
-	// Trim trailing zeros
-	n := len(reply)
+	n := int(rc)
+	if n > len(reply) {
+		n = len(reply)
+	}
 	for n > 0 && reply[n-1] == 0 {
 		n--
 	}
 	return reply[:n], nil
+}
+
+// SendRawNoReply sends raw bytes to the rig without waiting for a response.
+func (r *Rig) SendRawNoReply(cmd []byte) error {
+	if len(cmd) == 0 {
+		return fmt.Errorf("hamlib: empty raw command")
+	}
+	if C.rig_port_type_of(r.handle) == C.RIG_PORT_CUSTOM {
+		return fmt.Errorf("hamlib: SendRaw is not supported on backend-managed network rigs")
+	}
+	rc := C.rig_send_raw(r.handle,
+		(*C.uchar)(unsafe.Pointer(&cmd[0])), C.int(len(cmd)),
+		nil, 0, nil)
+	if rc < 0 {
+		return checkError(rc)
+	}
+	return nil
 }
 
 // ===========================================================================
@@ -1385,6 +1409,14 @@ func (r *Rig) SendRaw(cmd []byte) ([]byte, error) {
 
 // RigModel returns the rig model ID from the capabilities.
 func (r *Rig) RigModel() uint32 { return uint32(r.handle.caps.rig_model) }
+
+// MfgName returns the manufacturer name from the rig capabilities (e.g. "Yaesu", "Icom").
+func (r *Rig) MfgName() string {
+	if r.handle == nil || r.handle.caps == nil || r.handle.caps.mfg_name == nil {
+		return ""
+	}
+	return C.GoString(r.handle.caps.mfg_name)
+}
 
 // HasGetFunc returns the bitmask of gettable functions.
 func (r *Rig) HasGetFunc() uint64 { return uint64(r.handle.caps.has_get_func) }
