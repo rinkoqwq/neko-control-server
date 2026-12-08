@@ -25,6 +25,7 @@ typedef struct {
     int port_type;
     int has_net_auth;
     int supports_stream;
+    int supports_spectrum;
 } rig_list_entry_t;
 
 #define MAX_RIG_ENTRIES 4096
@@ -52,6 +53,9 @@ static int collect_rig_cb(const struct rig_caps *caps, void *data) {
         rig_list_buf[rig_list_count].port_type = (int)caps->port_type;
         rig_list_buf[rig_list_count].has_net_auth = caps_has_confparam(caps, "net_username");
         rig_list_buf[rig_list_count].supports_stream = (caps->stream_open != NULL) ? 1 : 0;
+        rig_list_buf[rig_list_count].supports_spectrum =
+            (((caps->has_set_func & RIG_FUNC_SPECTRUM) != 0) ||
+             (caps->spectrum_scopes[0].name != NULL)) ? 1 : 0;
         rig_list_count++;
     }
     return 1;
@@ -415,6 +419,11 @@ type Rig struct {
 
 	streamMu sync.Mutex
 	streams  map[*Stream]struct{}
+
+	spectrumMu        sync.Mutex
+	spectrumCB        SpectrumCallback
+	spectrumHandle    uintptr
+	spectrumHandlePtr unsafe.Pointer
 }
 
 // OpenConfig holds all parameters used to open a rig connection (serial, network, or Icom Network).
@@ -423,6 +432,7 @@ type OpenConfig struct {
 	Port             string // Serial device path or network host/IP
 	BaudRate         int
 	StopBits         int
+	EnableAsync      bool // Enables Hamlib async_data_handler on serial ports (required for serial Icom spectrum)
 	NetUsername      string
 	NetPassword      string
 	NetControlPort   int
@@ -524,6 +534,14 @@ func OpenWithConfig(cfg OpenConfig) (*Rig, error) {
 				return cleanupOnErr(fmt.Errorf("hamlib: set stop_bits: %w", err))
 			}
 		}
+		if cfg.EnableAsync {
+			// Serial Icom spectrum requires async_data_handler enabled before rig_open.
+			// Custom/network backends (Icom Network 3095-3100) deliver async frames on their
+			// own CI-V receive thread and must NOT set async=1.
+			if err := setConfIfSupported("async", "1"); err != nil {
+				return cleanupOnErr(fmt.Errorf("hamlib: set async: %w", err))
+			}
+		}
 	}
 
 	// Network-managed rig parameters (e.g. Icom RS-BA1/LAN Network models).
@@ -584,15 +602,25 @@ func OpenWithConfig(cfg OpenConfig) (*Rig, error) {
 	}, nil
 }
 
+// PortType returns the Hamlib port type name for this opened rig (e.g. "serial", "custom").
+func (r *Rig) PortType() string {
+	if r == nil || r.handle == nil {
+		return "none"
+	}
+	return portTypeName(C.rig_port_type_of(r.handle))
+}
+
 // Close closes any active streams, closes the rig connection, and releases resources.
 func (r *Rig) Close() error {
 	if r.handle == nil {
 		return nil
 	}
+	r.detachSpectrumBeforeClose()
 	r.closeAllStreams()
 	err := checkError(C.rig_close(r.handle))
 	C.rig_cleanup(r.handle)
 	r.handle = nil
+	r.freeSpectrumAfterClose()
 	return err
 }
 
@@ -1165,12 +1193,13 @@ func (r *Rig) PassbandWide(mode uint64) int64 {
 
 // RigInfo describes a registered Hamlib rig model.
 type RigInfo struct {
-	Model          int    `json:"model"`
-	MfgName        string `json:"mfg_name"`
-	ModelName      string `json:"model_name"`
-	PortType       string `json:"port_type"`
-	HasNetAuth     bool   `json:"has_net_auth"`
-	SupportsStream bool   `json:"supports_stream"`
+	Model            int    `json:"model"`
+	MfgName          string `json:"mfg_name"`
+	ModelName        string `json:"model_name"`
+	PortType         string `json:"port_type"`
+	HasNetAuth       bool   `json:"has_net_auth"`
+	SupportsStream   bool   `json:"supports_stream"`
+	SupportsSpectrum bool   `json:"supports_spectrum"`
 }
 
 func portTypeName(pt C.int) string {
@@ -1207,12 +1236,13 @@ func ListRigs() []RigInfo {
 		for i := 0; i < count; i++ {
 			e := C.rig_list_buf[i]
 			cache[i] = RigInfo{
-				Model:          int(e.model),
-				MfgName:        C.GoString(&e.mfg_name[0]),
-				ModelName:      C.GoString(&e.model_name[0]),
-				PortType:       portTypeName(e.port_type),
-				HasNetAuth:     e.has_net_auth != 0,
-				SupportsStream: e.supports_stream != 0,
+				Model:            int(e.model),
+				MfgName:          C.GoString(&e.mfg_name[0]),
+				ModelName:        C.GoString(&e.model_name[0]),
+				PortType:         portTypeName(e.port_type),
+				HasNetAuth:       e.has_net_auth != 0,
+				SupportsStream:   e.supports_stream != 0,
+				SupportsSpectrum: e.supports_spectrum != 0,
 			}
 		}
 		listRigsCache = cache

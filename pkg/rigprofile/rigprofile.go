@@ -34,6 +34,10 @@ type ProfileData struct {
 	CaptureDevice    int            `json:"capture_device"`
 	PlaybackDevice   int            `json:"playback_device"`
 	SampleRate       int            `json:"sample_rate"`
+	SpectrumSource   string         `json:"spectrum_source,omitempty"` // "" / "auto" / "none" / "icom" / "mock" / future yaesu
+	SpectrumPort     string         `json:"spectrum_port,omitempty"`
+	SpectrumBaud     int            `json:"spectrum_baud,omitempty"`
+	SpectrumSpanHz   int            `json:"spectrum_span_hz,omitempty"`
 	Funcs            []string       `json:"funcs"`
 	Levels           []string       `json:"levels"`
 	CustomButtons    []CustomButton `json:"custom_buttons"`

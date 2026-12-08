@@ -14,15 +14,19 @@ func (RigStateUpdated) eventTag() {}
 // ProfileChanged is published when the active rig profile changes.
 // Disconnected=true means the rig was disconnected (no active profile).
 type ProfileChanged struct {
-	ProfileID    int64
-	RigModel     uint32
-	RigModelName string
-	AudioSource  string // "local" | "rig"
-	CaptureIdx   int
-	PlaybackIdx  int
-	SampleRate   uint32
-	Reconnected  bool // true when the rig connection was reopened
-	Disconnected bool // true when profile is nil (rig disconnected)
+	ProfileID      int64
+	RigModel       uint32
+	RigModelName   string
+	AudioSource    string // "local" | "rig"
+	CaptureIdx     int
+	PlaybackIdx    int
+	SampleRate     uint32
+	SpectrumSource string // "" | "auto" | "none" | "icom" | "mock"
+	SpectrumPort   string
+	SpectrumBaud   int
+	SpectrumSpanHz int
+	Reconnected    bool // true when the rig connection was reopened
+	Disconnected   bool // true when profile is nil (rig disconnected)
 }
 
 func (ProfileChanged) eventTag() {}
@@ -37,11 +41,12 @@ func (SettingsChanged) eventTag() {}
 // CapsChanged is published when rig capabilities change
 // (connect/disconnect/profile switch).
 type CapsChanged struct {
-	AllFuncs      any
-	AllLevels     any
-	Funcs         any
-	Levels        any
-	ActiveProfile int64
+	AllFuncs          any
+	AllLevels         any
+	Funcs             any
+	Levels            any
+	ActiveProfile     int64
+	SpectrumAvailable bool
 }
 
 func (CapsChanged) eventTag() {}

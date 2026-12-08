@@ -60,12 +60,13 @@ func NewHubService(bus *eventbus.Bus, rig *RigService, poll *PollService) *HubSe
 	// Subscribe: broadcast caps changes to all WS clients
 	eventbus.Subscribe(bus, func(e eventbus.CapsChanged) {
 		hs.hub.broadcast(map[string]interface{}{
-			"type":          "caps",
-			"allFuncs":      e.AllFuncs,
-			"allLevels":     e.AllLevels,
-			"funcs":         e.Funcs,
-			"levels":        e.Levels,
-			"activeProfile": e.ActiveProfile,
+			"type":              "caps",
+			"allFuncs":          e.AllFuncs,
+			"allLevels":         e.AllLevels,
+			"funcs":             e.Funcs,
+			"levels":            e.Levels,
+			"activeProfile":     e.ActiveProfile,
+			"spectrumAvailable": e.SpectrumAvailable,
 		})
 	})
 
@@ -204,6 +205,9 @@ func (hs *HubService) commandLoop() {
 				}
 
 				// Schedule a debounced quick poll once the burst drains.
+				if cmd.msg.Type == "setMode" && err == nil {
+					go hs.poll.PollMode()
+				}
 				if !hs.hasQueuedCommands() {
 					hs.poll.ScheduleQuickPoll(commandQuickPollDelay)
 				}

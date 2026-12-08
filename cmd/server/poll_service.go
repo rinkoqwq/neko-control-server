@@ -365,12 +365,16 @@ func (ps *PollService) PollFull() {
 		return
 	}
 	if err := ps.rig.WithRig(func(rig *hamlib.Rig, vfo uint32) error {
-		if mode, _, err := rig.GetMode(vfo); err == nil {
+		if mode, width, err := rig.GetMode(vfo); err == nil {
 			currentMode = hamlib.ModeName(mode)
-			items = append(items, map[string]interface{}{
+			item := map[string]interface{}{
 				"param": "mode",
 				"mode":  currentMode,
-			})
+			}
+			if width > 0 {
+				item["passband"] = width
+			}
+			items = append(items, item)
 		}
 		return nil
 	}); err != nil {
@@ -480,4 +484,37 @@ func (ps *PollService) PollFull() {
 			Items: items,
 		})
 	}
+}
+
+// PollMode performs a fast single-command read of current mode and passband width
+// (triggered immediately after setMode so UI/spectrum reflects actual filter width).
+func (ps *PollService) PollMode() {
+	if !ps.rig.IsConnected() {
+		return
+	}
+	var currentMode string
+	var width int64
+	if err := ps.rig.WithRig(func(rig *hamlib.Rig, vfo uint32) error {
+		m, w, err := rig.GetMode(vfo)
+		if err != nil {
+			return err
+		}
+		currentMode = hamlib.ModeName(m)
+		width = w
+		return nil
+	}); err != nil {
+		return
+	}
+	item := map[string]interface{}{
+		"param": "mode",
+		"mode":  currentMode,
+	}
+	if width > 0 {
+		item["passband"] = width
+	}
+	eventbus.Publish(ps.bus, eventbus.RigStateUpdated{
+		Mode:  currentMode,
+		PTT:   ps.pttOn.Load(),
+		Items: []interface{}{item},
+	})
 }

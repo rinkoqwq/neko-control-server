@@ -158,6 +158,7 @@ func main() {
 	hubSvc := NewHubService(bus, rigSvc, pollSvc)
 
 	audioSvc := NewAudioService(bus, rigSvc, iceServers)
+	spectrumSvc := NewSpectrumService(bus, rigSvc)
 	cloudlogSvc := NewCloudlogService(bus)
 	rigctldSvc := NewRigctldService(bus, rigSvc)
 	recordingPlayer := recording.NewPlayer(bus)
@@ -181,6 +182,7 @@ func main() {
 			activeProfile.Data.PlaybackDevice,
 			sampleRate,
 		)
+		spectrumSvc.SetInitialProfile(activeProfile)
 		cloudlogSvc.setRadioName(rigModelName(uint32(activeProfile.Data.RigModel)))
 	} else if *model > 0 {
 		rigSvc.LoadFallback(uint32(*model), *port, 0, 0)
@@ -189,6 +191,7 @@ func main() {
 			fallbackAudioSource = "rig"
 		}
 		audioSvc.SetInitialConfig(fallbackAudioSource, *captureIdx, *playbackIdx, 48000)
+		spectrumSvc.SetInitialProfile(nil)
 		cloudlogSvc.setRadioName(rigModelName(uint32(*model)))
 	} else {
 		log.Println("[Profile] No active profile — starting disconnected")
@@ -203,10 +206,12 @@ func main() {
 	pollSvc.Start(effectiveSettings.QuickPollMs, effectiveSettings.SlowPollMs)
 
 	// -----------------------------------------------------------------------
-	// HTTP routes — rig control (WebSocket)
+	// HTTP routes — rig control & spectrum (WebSocket)
 	// -----------------------------------------------------------------------
 
 	http.HandleFunc("/rig", hubSvc.HandleWS)
+	http.HandleFunc("/spectrum", spectrumSvc.HandleWS)
+	http.HandleFunc("/api/spectrum/status", spectrumSvc.HandleStatus)
 
 	// -----------------------------------------------------------------------
 	// HTTP routes — audio
@@ -374,6 +379,7 @@ func main() {
 	}
 
 	// Clean up services in reverse dependency order before deferred rigSvc.Close() and db.Close().
+	spectrumSvc.Stop()
 	rigctldSvc.Stop()
 	pollSvc.Stop()
 	hubSvc.Stop()

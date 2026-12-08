@@ -75,32 +75,24 @@
 ### Linux (Debian/Ubuntu)
 
 ```bash
-sudo apt-get install build-essential libasound2-dev libudev-dev libopus-dev libopusfile-dev
+sudo apt-get install build-essential autoconf automake libtool patch libasound2-dev libudev-dev libopus-dev libopusfile-dev
 ```
 
-还需要安装 Hamlib：
+还需要安装带项目补丁的 Hamlib 5.0：
 
 ```bash
-# 从源码编译 Hamlib (推荐 4.7.1+)
-curl -L https://github.com/Hamlib/Hamlib/releases/download/4.7.1/hamlib-4.7.1.tar.gz | tar xz
-cd hamlib-4.7.1
-./configure --prefix=/usr/local --disable-shared --enable-static --without-readline
-make -j$(nproc)
-sudo make install
-sudo ldconfig
+cd server
+bash ./scripts/build-hamlib.sh --prefix /usr/local --sudo
 ```
 
 ### macOS
 
 ```bash
-brew install automake libtool opus opusfile
+brew install autoconf automake libtool opus opusfile
 
-# 编译 Hamlib
-curl -L https://github.com/Hamlib/Hamlib/releases/download/4.7.1/hamlib-4.7.1.tar.gz | tar xz
-cd hamlib-4.7.1
-./configure --prefix=/usr/local --disable-shared --enable-static --without-readline --without-libusb
-make -j$(sysctl -n hw.ncpu)
-sudo make install
+# 编译并安装带项目补丁的 Hamlib 5.0
+cd server
+bash ./scripts/build-hamlib.sh --prefix /usr/local --sudo --extra-configure "--without-libusb"
 ```
 
 ### Windows (MSYS2 UCRT64)
@@ -109,14 +101,11 @@ sudo make install
 pacman -S mingw-w64-ucrt-x86_64-go mingw-w64-ucrt-x86_64-gcc \
   mingw-w64-ucrt-x86_64-pkg-config mingw-w64-ucrt-x86_64-opus \
   mingw-w64-ucrt-x86_64-opusfile mingw-w64-ucrt-x86_64-libogg \
-  make autoconf automake libtool
+  make autoconf automake libtool patch
 
-# 编译 Hamlib
-curl -L https://github.com/Hamlib/Hamlib/releases/download/4.7.1/hamlib-4.7.1.tar.gz | tar xz
-cd hamlib-4.7.1
-./configure --prefix=/ucrt64 --disable-shared --enable-static --without-readline
-make -j$(nproc)
-make install
+# 编译并安装带项目补丁的 Hamlib 5.0
+cd server
+bash ./scripts/build-hamlib.sh --prefix /ucrt64
 ```
 
 ## 编译

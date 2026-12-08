@@ -66,16 +66,21 @@ type RigService struct {
 	mu  sync.Mutex
 	rig *hamlib.Rig
 
-	capsMu          sync.RWMutex
-	connected       bool
-	rigInfo         string
-	allFuncCaps     []FuncEntry
-	allLevelCaps    []LevelEntry
-	funcs           []FuncEntry // active subset (filtered by profile)
-	levels          []LevelEntry
-	activeProfileID int64
+	capsMu              sync.RWMutex
+	connected           bool
+	rigInfo             string
+	rigSupportsSpectrum bool
+	spectrumAvailable   bool
+	allFuncCaps         []FuncEntry
+	allLevelCaps        []LevelEntry
+	funcs               []FuncEntry // active subset (filtered by profile)
+	levels              []LevelEntry
+	activeProfileID     int64
 
 	rigProfileStore *rigprofile.Store
+
+	beforeCloseMu   sync.Mutex
+	beforeCloseHook func()
 
 	currentCfg rigConnKey
 	rxOnlyMode bool
@@ -94,6 +99,7 @@ type rigConnKey struct {
 	port             string
 	baudRate         int
 	stopBits         int
+	enableAsync      bool
 	netUsername      string
 	netPassword      string
 	netControlPort   int
@@ -111,6 +117,7 @@ func (k rigConnKey) toOpenConfig() hamlib.OpenConfig {
 		Port:             k.port,
 		BaudRate:         k.baudRate,
 		StopBits:         k.stopBits,
+		EnableAsync:      k.enableAsync,
 		NetUsername:      k.netUsername,
 		NetPassword:      k.netPassword,
 		NetControlPort:   k.netControlPort,
@@ -140,11 +147,15 @@ func profileToConnKey(p *rigprofile.Profile) rigConnKey {
 	if p.Data.NetTXEnable != nil {
 		txEnable = *p.Data.NetTXEnable
 	}
+	model := uint32(p.Data.RigModel)
+	specMode := strings.ToLower(strings.TrimSpace(p.Data.SpectrumSource))
+	enableAsync := rigModelSupportsSerialSpectrum(model) && specMode != "none" && specMode != "off" && specMode != "disabled" && specMode != "mock"
 	return rigConnKey{
-		model:            uint32(p.Data.RigModel),
+		model:            model,
 		port:             strings.TrimSpace(p.Data.SerialPort),
 		baudRate:         p.Data.BaudRate,
 		stopBits:         p.Data.StopBits,
+		enableAsync:      enableAsync,
 		netUsername:      p.Data.NetUsername,
 		netPassword:      p.Data.NetPassword,
 		netControlPort:   p.Data.NetControlPort,
@@ -296,6 +307,73 @@ func (rs *RigService) RigLocked() (*hamlib.Rig, func()) {
 	return rs.rig, rs.mu.Unlock
 }
 
+// WithRigRead is an alias for WithRig used by spectrum sources.
+func (rs *RigService) WithRigRead(fn func(rig *hamlib.Rig, vfo uint32) error) error {
+	return rs.WithRig(fn)
+}
+
+// SetBeforeCloseHook registers a callback invoked before closing or reconnecting the Hamlib rig.
+func (rs *RigService) SetBeforeCloseHook(fn func()) {
+	rs.beforeCloseMu.Lock()
+	rs.beforeCloseHook = fn
+	rs.beforeCloseMu.Unlock()
+}
+
+func (rs *RigService) runBeforeCloseHook() {
+	rs.beforeCloseMu.Lock()
+	fn := rs.beforeCloseHook
+	rs.beforeCloseMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// SetSpectrumCallback registers a spectrum callback on the active rig.
+func (rs *RigService) SetSpectrumCallback(cb hamlib.SpectrumCallback) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig != nil {
+		rs.rig.SetSpectrumCallback(cb)
+	}
+}
+
+// ClearSpectrumCallback detaches the spectrum callback on the active rig.
+func (rs *RigService) ClearSpectrumCallback() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig != nil {
+		rs.rig.ClearSpectrumCallback()
+	}
+}
+
+// GetSpectrumCaps returns the active rig's Hamlib spectrum capabilities.
+func (rs *RigService) GetSpectrumCaps() hamlib.SpectrumCaps {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig == nil {
+		return hamlib.SpectrumCaps{}
+	}
+	return rs.rig.GetSpectrumCaps()
+}
+
+// SupportsSpectrum reports whether the currently open rig supports Hamlib spectrum scope streaming.
+func (rs *RigService) SupportsSpectrum() bool {
+	rs.capsMu.RLock()
+	defer rs.capsMu.RUnlock()
+	return rs.connected && rs.rigSupportsSpectrum
+}
+
+// IsNetworkPort reports whether the currently open rig uses a network/custom port (e.g. Icom Network).
+func (rs *RigService) IsNetworkPort() bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.rig == nil {
+		return false
+	}
+	pt := rs.rig.PortType()
+	return pt == "custom" || pt == "network" || pt == "udp_network"
+}
+
 // CapsSnapshot returns the current capabilities for sending to a client.
 func (rs *RigService) CapsSnapshot() map[string]interface{} {
 	rs.capsMu.RLock()
@@ -304,6 +382,7 @@ func (rs *RigService) CapsSnapshot() map[string]interface{} {
 	funcs := append([]FuncEntry(nil), rs.funcs...)
 	levels := append([]LevelEntry(nil), rs.levels...)
 	activeProfile := rs.activeProfileID
+	spectrumAvailable := rs.spectrumAvailable
 	rs.capsMu.RUnlock()
 
 	if allFuncs == nil {
@@ -320,12 +399,13 @@ func (rs *RigService) CapsSnapshot() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"type":          "caps",
-		"allFuncs":      allFuncs,
-		"allLevels":     allLevels,
-		"funcs":         funcs,
-		"levels":        levels,
-		"activeProfile": activeProfile,
+		"type":              "caps",
+		"allFuncs":          allFuncs,
+		"allLevels":         allLevels,
+		"funcs":             funcs,
+		"levels":            levels,
+		"activeProfile":     activeProfile,
+		"spectrumAvailable": spectrumAvailable,
 	}
 }
 
@@ -472,10 +552,12 @@ func (rs *RigService) applyProfileLocked(p *rigprofile.Profile) {
 		rs.funcs = rs.allFuncCaps
 		rs.levels = rs.allLevelCaps
 		rs.activeProfileID = 0
+		rs.spectrumAvailable = resolveSpectrumSource("auto", rs.connected && rs.rigSupportsSpectrum) != "none"
 		return
 	}
 
 	rs.activeProfileID = p.ID
+	rs.spectrumAvailable = resolveSpectrumSource(p.Data.SpectrumSource, rs.connected && rs.rigSupportsSpectrum) != "none"
 
 	funcSet := make(map[string]bool, len(p.Data.Funcs))
 	for _, name := range p.Data.Funcs {
@@ -504,11 +586,12 @@ func (rs *RigService) applyProfileLocked(p *rigprofile.Profile) {
 func (rs *RigService) publishCaps() {
 	snap := rs.CapsSnapshot()
 	eventbus.Publish(rs.bus, eventbus.CapsChanged{
-		AllFuncs:      snap["allFuncs"],
-		AllLevels:     snap["allLevels"],
-		Funcs:         snap["funcs"],
-		Levels:        snap["levels"],
-		ActiveProfile: snap["activeProfile"].(int64),
+		AllFuncs:          snap["allFuncs"],
+		AllLevels:         snap["allLevels"],
+		Funcs:             snap["funcs"],
+		Levels:            snap["levels"],
+		ActiveProfile:     snap["activeProfile"].(int64),
+		SpectrumAvailable: snap["spectrumAvailable"].(bool),
 	})
 }
 
@@ -572,6 +655,8 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 	rs.BumpWriteSeq()
 
 	if p == nil {
+		rs.runBeforeCloseHook()
+
 		rs.mu.Lock()
 		if rs.rig != nil {
 			rs.rig.Close()
@@ -583,6 +668,7 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 		rs.capsMu.Lock()
 		rs.connected = false
 		rs.rigInfo = ""
+		rs.rigSupportsSpectrum = false
 		rs.allFuncCaps = nil
 		rs.allLevelCaps = nil
 		rs.applyProfileLocked(nil)
@@ -603,7 +689,15 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 
 	rs.mu.Lock()
 	needReconnect := nextCfg != rs.currentCfg || rs.rig == nil
+	rs.mu.Unlock()
 
+	if needReconnect {
+		// Stop spectrum streaming cleanly before closing/reopening the Hamlib handle.
+		rs.runBeforeCloseHook()
+	}
+
+	rs.mu.Lock()
+	needReconnect = nextCfg != rs.currentCfg || rs.rig == nil
 	if needReconnect {
 		if err := rs.reconnectRigLocked(nextCfg); err != nil {
 			log.Printf("[Profile] Rig reconnect failed: %v", err)
@@ -624,15 +718,19 @@ func (rs *RigService) ApplyFullProfile(p *rigprofile.Profile) {
 	}
 
 	eventbus.Publish(rs.bus, eventbus.ProfileChanged{
-		ProfileID:    p.ID,
-		RigModel:     uint32(p.Data.RigModel),
-		RigModelName: rigModelName(uint32(p.Data.RigModel)),
-		AudioSource:  resolveAudioSource(p),
-		CaptureIdx:   p.Data.CaptureDevice,
-		PlaybackIdx:  p.Data.PlaybackDevice,
-		SampleRate:   sampleRate,
-		Reconnected:  needReconnect,
-		Disconnected: false,
+		ProfileID:      p.ID,
+		RigModel:       uint32(p.Data.RigModel),
+		RigModelName:   rigModelName(uint32(p.Data.RigModel)),
+		AudioSource:    resolveAudioSource(p),
+		CaptureIdx:     p.Data.CaptureDevice,
+		PlaybackIdx:    p.Data.PlaybackDevice,
+		SampleRate:     sampleRate,
+		SpectrumSource: p.Data.SpectrumSource,
+		SpectrumPort:   p.Data.SpectrumPort,
+		SpectrumBaud:   p.Data.SpectrumBaud,
+		SpectrumSpanHz: p.Data.SpectrumSpanHz,
+		Reconnected:    needReconnect,
+		Disconnected:   false,
 	})
 	rs.publishCaps()
 }
@@ -674,6 +772,7 @@ func (rs *RigService) reconnectRigLocked(cfg rigConnKey) error {
 	rs.capsMu.Lock()
 	rs.connected = false
 	rs.rigInfo = ""
+	rs.rigSupportsSpectrum = false
 	rs.funcs = nil
 	rs.levels = nil
 	rs.allFuncCaps = nil
@@ -689,16 +788,18 @@ func (rs *RigService) reconnectRigLocked(cfg rigConnKey) error {
 	rs.rig = rig
 	rs.rxOnlyMode = rxOnly
 	info := rig.GetInfo()
+	supportsSpec := rig.SupportsSpectrum()
 	allFuncs, allLevels := capsFromRig(rig)
 
 	rs.capsMu.Lock()
 	rs.connected = true
 	rs.rigInfo = info
+	rs.rigSupportsSpectrum = supportsSpec
 	rs.allFuncCaps = allFuncs
 	rs.allLevelCaps = allLevels
 	rs.capsMu.Unlock()
 
-	log.Printf("[Profile] Rig connected: model=%d port=%q rxOnly=%v info=%q", cfg.model, cfg.port, rxOnly, info)
+	log.Printf("[Profile] Rig connected: model=%d port=%q rxOnly=%v spectrum=%v info=%q", cfg.model, cfg.port, rxOnly, supportsSpec, info)
 	return nil
 }
 
@@ -710,19 +811,22 @@ func (rs *RigService) openRigLocked(cfg rigConnKey) {
 	rig, rxOnly, err := openRigHandle(cfg)
 
 	var info string
+	var supportsSpec bool
 	if err != nil {
 		log.Printf("WARNING: Failed to open rig: %v — starting without rig", err)
 	} else {
 		rs.rig = rig
 		rs.rxOnlyMode = rxOnly
 		info = rig.GetInfo()
-		log.Printf("Rig opened: model=%d port=%q rxOnly=%v info=%q", cfg.model, cfg.port, rxOnly, info)
+		supportsSpec = rig.SupportsSpectrum()
+		log.Printf("Rig opened: model=%d port=%q rxOnly=%v spectrum=%v info=%q", cfg.model, cfg.port, rxOnly, supportsSpec, info)
 	}
 
 	allFuncs, allLevels := capsFromRig(rs.rig)
 	rs.capsMu.Lock()
 	rs.connected = rs.rig != nil
 	rs.rigInfo = info
+	rs.rigSupportsSpectrum = supportsSpec
 	rs.allFuncCaps = allFuncs
 	rs.allLevelCaps = allLevels
 	rs.capsMu.Unlock()
@@ -755,6 +859,7 @@ func (rs *RigService) LoadFallback(model uint32, port string, baudRate, stopBits
 		port:        port,
 		baudRate:    baudRate,
 		stopBits:    stopBits,
+		enableAsync: rigModelSupportsSerialSpectrum(model),
 		netTXEnable: true,
 	})
 	rs.capsMu.Lock()
@@ -764,6 +869,8 @@ func (rs *RigService) LoadFallback(model uint32, port string, baudRate, stopBits
 
 // Close closes the rig connection if open.
 func (rs *RigService) Close() {
+	rs.runBeforeCloseHook()
+
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.rig != nil {
@@ -774,6 +881,8 @@ func (rs *RigService) Close() {
 	rs.capsMu.Lock()
 	rs.connected = false
 	rs.rigInfo = ""
+	rs.rigSupportsSpectrum = false
+	rs.spectrumAvailable = false
 	rs.capsMu.Unlock()
 }
 
@@ -800,6 +909,18 @@ func rigModelSupportsStream(model uint32) bool {
 	for _, r := range hamlib.ListRigs() {
 		if uint32(r.Model) == model {
 			return r.SupportsStream
+		}
+	}
+	return false
+}
+
+// rigModelSupportsSerialSpectrum returns true only for serial-port models that declare
+// spectrum scope support (e.g. USB CI-V Icom). Custom/network models deliver async frames
+// via their own network session thread and must not enable serial async_data_handler.
+func rigModelSupportsSerialSpectrum(model uint32) bool {
+	for _, r := range hamlib.ListRigs() {
+		if uint32(r.Model) == model {
+			return r.SupportsSpectrum && r.PortType == "serial"
 		}
 	}
 	return false

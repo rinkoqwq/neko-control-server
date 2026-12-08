@@ -1,0 +1,19 @@
+Icom LAN/Network spectrum scope frames (e.g. IC-705/IC-7300/IC-7610/IC-9700
+475-bin or 689-bin 0x27 0x00 CI-V payloads) exceed 256 bytes and get silently
+truncated on the right side by icom_network_session_civ_handle_frame().
+Raising the per-frame buffer to 1024 matches ICOM_NETWORK_SESSION_PACKET_MAX
+(2048) and preserves full spectrum lines without truncation.
+
+Applies to Hamlib commit af198ace7697c84f5d8ce084271208e383012792.
+
+--- a/rigs/icom/network_session.c
++++ b/rigs/icom/network_session.c
+@@ -81,7 +81,7 @@
+ #include "network_utils.h"
+ 
+ #define ICOM_NETWORK_SESSION_PACKET_MAX         2048
+-#define ICOM_NETWORK_SESSION_CIV_FRAME_MAX   256
++#define ICOM_NETWORK_SESSION_CIV_FRAME_MAX  1024
+ #define ICOM_NETWORK_SESSION_CIV_QUEUE_LENGTH   32
+ #define ICOM_NETWORK_SESSION_AUDIO_FRAME_MAX 1600
+ #define ICOM_NETWORK_SESSION_AUDIO_QUEUE_LENGTH 64
