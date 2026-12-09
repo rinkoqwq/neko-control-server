@@ -13,6 +13,7 @@ env:
   GO_VERSION: "1.25.0"
   NODE_VERSION: "22"
   FRONTEND_REPO: "rinkoqwq/neko-control-client"
+  MAX_GLIBC: "2.35"
 
 jobs:
   frontend:
@@ -41,11 +42,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
+            container: ubuntu:22.04
             goos: linux
             goarch: amd64
             artifact: neko-control-linux-amd64
           - os: ubuntu-24.04-arm
+            container: ubuntu:22.04
             goos: linux
             goarch: arm64
             artifact: neko-control-linux-arm64
@@ -63,9 +66,20 @@ jobs:
             artifact: neko-control-windows-amd64
 
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     name: ${{ matrix.goos }}/${{ matrix.goarch }}
 
     steps:
+      # ── Linux: build inside ubuntu:22.04 so the binary only needs glibc 2.35 ──
+      - name: Install dependencies (Linux)
+        if: matrix.goos == 'linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential autoconf automake libtool patch pkg-config libasound2-dev libudev-dev libopus-dev libopusfile-dev
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
@@ -77,13 +91,11 @@ jobs:
           name: frontend-dist
           path: frontend
 
-      # ── Linux: build hamlib from source + install ALSA headers ──
-      - name: Install dependencies (Linux)
+      # ── Linux: build hamlib from source ──
+      - name: Build hamlib (Linux)
         if: matrix.goos == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential autoconf automake libtool patch libasound2-dev libudev-dev libopus-dev libopusfile-dev
-          HAMLIB_COMMIT="${{ env.HAMLIB_COMMIT }}" bash ./scripts/build-hamlib.sh --prefix /usr/local --sudo
+          HAMLIB_COMMIT="${{ env.HAMLIB_COMMIT }}" bash ./scripts/build-hamlib.sh --prefix /usr/local
 
       # ── macOS: build hamlib from source ──
       - name: Install dependencies (macOS)
@@ -127,6 +139,16 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           go build -ldflags="-s -w" -o ${{ matrix.artifact }} ./cmd/server/
+
+      - name: Check glibc requirement (Linux)
+        if: matrix.goos == 'linux'
+        run: |
+          required=$(readelf -V ${{ matrix.artifact }} | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n1)
+          echo "Requires GLIBC_${required} (max allowed GLIBC_${MAX_GLIBC})"
+          if [ "$(printf '%s\n%s\n' "$required" "$MAX_GLIBC" | sort -V | tail -n1)" != "$MAX_GLIBC" ]; then
+            echo "::error::${{ matrix.artifact }} requires GLIBC_${required}, newer than GLIBC_${MAX_GLIBC}"
+            exit 1
+          fi
 
       - name: Build (Windows)
         if: matrix.goos == 'windows'
