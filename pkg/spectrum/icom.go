@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go-rig-control/pkg/hamlib"
@@ -25,12 +24,11 @@ type IcomRigBridge interface {
 type IcomSource struct {
 	rig IcomRigBridge
 
-	mu       sync.RWMutex
-	caps     Caps
-	state    SourceState
-	rawCaps  hamlib.SpectrumCaps
-	seq      atomic.Uint32
-	warnOnce sync.Once
+	mu            sync.RWMutex
+	caps          Caps
+	state         SourceState
+	stateObserver func(SourceState)
+	warnOnce      sync.Once
 }
 
 // NewIcomSource creates a Hamlib-backed Icom spectrum source.
@@ -58,10 +56,7 @@ func NewIcomSource(rig IcomRigBridge) *IcomSource {
 		SignalMinDB: -60,
 		SignalMaxDB: 0,
 	}
-	st := SourceState{
-		ScopeID: 0,
-		Mode:    "center",
-	}
+	st := SourceState{Mode: "center"}
 	if len(scopes) > 0 {
 		st.ScopeID = scopes[0].ID
 	}
@@ -69,14 +64,7 @@ func NewIcomSource(rig IcomRigBridge) *IcomSource {
 		st.SpanHz = rawCaps.SpansHz[len(rawCaps.SpansHz)/2]
 	}
 
-	s := &IcomSource{
-		rig:     rig,
-		caps:    caps,
-		state:   st,
-		rawCaps: rawCaps,
-	}
-	s.refreshInitialState()
-	return s
+	return &IcomSource{rig: rig, caps: caps, state: st}
 }
 
 func (s *IcomSource) Name() string { return "icom" }
@@ -93,108 +81,107 @@ func (s *IcomSource) State() SourceState {
 	return s.state
 }
 
+func (s *IcomSource) SetStateObserver(fn func(SourceState)) {
+	s.mu.Lock()
+	s.stateObserver = fn
+	s.mu.Unlock()
+}
+
+func (s *IcomSource) notifyState() {
+	s.mu.RLock()
+	cb, st := s.stateObserver, s.state
+	s.mu.RUnlock()
+	if cb != nil {
+		cb(st)
+	}
+}
+
 func (s *IcomSource) refreshInitialState() {
 	_ = s.rig.WithRigRead(func(rig *hamlib.Rig, vfo uint32) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.rawCaps.CanMode {
+		if s.caps.CanMode {
 			if m, err := rig.GetLevelInt(vfo, hamlib.LevelSpectrumMode); err == nil {
 				if name := hamlib.SpectrumMode(m).String(); name != "none" {
 					s.state.Mode = name
 				}
 			}
 		}
-		if s.rawCaps.CanSpan {
+		if s.caps.CanSpan {
 			if sp, err := rig.GetLevelInt(vfo, hamlib.LevelSpectrumSpan); err == nil && sp > 0 {
 				s.state.SpanHz = float64(sp)
 			}
 		}
-		if s.rawCaps.CanRef {
+		if s.caps.CanRef {
 			if ref, err := rig.GetLevelFloat(vfo, hamlib.LevelSpectrumRef); err == nil {
 				s.state.RefDB = ref
 			}
 		}
-		if s.rawCaps.CanHold {
+		if s.caps.CanHold {
 			if hold, err := rig.GetFunc(vfo, hamlib.FuncSpectrumHold); err == nil {
 				s.state.Hold = hold
 			}
 		}
 		return nil
 	})
+	s.notifyState()
 }
 
 // ApplyControl dispatches a live spectrum control command to the Icom transceiver.
 func (s *IcomSource) ApplyControl(cmd ControlCmd) (SourceState, error) {
+	var writeFn func(*hamlib.Rig, uint32) error
+	var applyState func(*SourceState)
+
 	switch cmd.Type {
 	case "setSpan":
 		if cmd.SpanHz <= 0 {
 			return s.State(), fmt.Errorf("invalid spanHz: %v", cmd.SpanHz)
 		}
-		err := s.rig.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
+		writeFn = func(rig *hamlib.Rig, vfo uint32) error {
 			return rig.SetLevelInt(vfo, hamlib.LevelSpectrumSpan, int(cmd.SpanHz))
-		})
-		if err != nil {
-			return s.State(), err
 		}
-		s.mu.Lock()
-		s.state.SpanHz = cmd.SpanHz
-		st := s.state
-		s.mu.Unlock()
-		return st, nil
+		applyState = func(st *SourceState) { st.SpanHz = cmd.SpanHz }
 
 	case "setMode":
 		m := hamlib.ParseSpectrumMode(cmd.Mode)
 		if m == hamlib.SpectrumModeNone {
 			return s.State(), fmt.Errorf("unsupported spectrum mode: %q", cmd.Mode)
 		}
-		err := s.rig.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
+		writeFn = func(rig *hamlib.Rig, vfo uint32) error {
 			return rig.SetLevelInt(vfo, hamlib.LevelSpectrumMode, int(m))
-		})
-		if err != nil {
-			return s.State(), err
 		}
-		s.mu.Lock()
-		s.state.Mode = m.String()
-		st := s.state
-		s.mu.Unlock()
-		return st, nil
+		applyState = func(st *SourceState) { st.Mode = m.String() }
 
 	case "setRef":
-		err := s.rig.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
+		writeFn = func(rig *hamlib.Rig, vfo uint32) error {
 			return rig.SetLevelFloat(vfo, hamlib.LevelSpectrumRef, cmd.RefDB)
-		})
-		if err != nil {
-			return s.State(), err
 		}
-		s.mu.Lock()
-		s.state.RefDB = cmd.RefDB
-		st := s.state
-		s.mu.Unlock()
-		return st, nil
+		applyState = func(st *SourceState) { st.RefDB = cmd.RefDB }
 
 	case "setHold":
-		err := s.rig.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
+		writeFn = func(rig *hamlib.Rig, vfo uint32) error {
 			return rig.SetFunc(vfo, hamlib.FuncSpectrumHold, cmd.Hold)
-		})
-		if err != nil {
-			return s.State(), err
 		}
-		s.mu.Lock()
-		s.state.Hold = cmd.Hold
-		st := s.state
-		s.mu.Unlock()
-		return st, nil
+		applyState = func(st *SourceState) { st.Hold = cmd.Hold }
 
 	case "setScope":
-		s.mu.Lock()
-		s.state.ScopeID = cmd.ScopeID
-		st := s.state
-		s.mu.Unlock()
-		return st, nil
+		applyState = func(st *SourceState) { st.ScopeID = cmd.ScopeID }
 
 	default:
 		return s.State(), fmt.Errorf("unknown spectrum control command: %q", cmd.Type)
 	}
+
+	if writeFn != nil {
+		if err := s.rig.WithRigWrite(writeFn); err != nil {
+			return s.State(), err
+		}
+	}
+
+	s.mu.Lock()
+	applyState(&s.state)
+	st := s.state
+	s.mu.Unlock()
+	return st, nil
 }
 
 // Run enables RIG_FUNC_SPECTRUM on the radio and streams normalized frames until ctx is done.
@@ -219,7 +206,6 @@ func (s *IcomSource) Run(ctx context.Context, emit func(Frame)) error {
 
 	defer func() {
 		s.rig.ClearSpectrumCallback()
-		// Best-effort disable spectrum output so the radio stops streaming when nobody watches.
 		_ = s.rig.WithRigWrite(func(rig *hamlib.Rig, vfo uint32) error {
 			return rig.SetFunc(vfo, hamlib.FuncSpectrum, false)
 		})
@@ -234,6 +220,7 @@ func (s *IcomSource) Run(ctx context.Context, emit func(Frame)) error {
 	s.refreshInitialState()
 	startTime := time.Now()
 	isNet := s.rig.IsNetworkPort()
+	var seq uint16
 
 	for {
 		select {
@@ -266,24 +253,24 @@ func (s *IcomSource) Run(ctx context.Context, emit func(Frame)) error {
 			var freqA, freqB float64
 			var axisKnown bool
 			if fixed {
-				freqA = line.LowEdgeFreq
-				freqB = line.HighEdgeFreq
+				freqA, freqB = line.LowEdgeFreq, line.HighEdgeFreq
 				axisKnown = freqA > 0 && freqB > freqA
 			} else {
-				freqA = line.CenterFreq
-				freqB = line.SpanFreq
+				freqA, freqB = line.CenterFreq, line.SpanFreq
 				axisKnown = freqA > 0 && freqB > 0
 			}
 
-			// Keep tracked state in sync with radio-reported mode/span.
+			stateChanged := false
 			if axisKnown {
 				s.mu.Lock()
 				s.caps.Bins = len(bins)
-				if m := line.Mode.String(); m != "none" {
+				if m := line.Mode.String(); m != "none" && s.state.Mode != m {
 					s.state.Mode = m
+					stateChanged = true
 				}
-				if !fixed && freqB > 0 {
+				if !fixed && freqB > 0 && s.state.SpanHz != freqB {
 					s.state.SpanHz = freqB
+					stateChanged = true
 				}
 				if line.SignalStrengthMax > line.SignalStrengthMin {
 					s.caps.SignalMinDB = line.SignalStrengthMin
@@ -291,13 +278,14 @@ func (s *IcomSource) Run(ctx context.Context, emit func(Frame)) error {
 				}
 				s.mu.Unlock()
 			}
+			if stateChanged {
+				s.notifyState()
+			}
 
-			seq := uint16(s.seq.Add(1))
-			tsMs := uint32(time.Since(startTime).Milliseconds())
-
+			seq++
 			emit(Frame{
 				Seq:  seq,
-				TsMs: tsMs,
+				TsMs: uint32(time.Since(startTime).Milliseconds()),
 				Meta: FrameMeta{
 					ScopeID:     uint8(line.ID & 0x03),
 					AxisKnown:   axisKnown,
@@ -316,20 +304,12 @@ func (s *IcomSource) Run(ctx context.Context, emit func(Frame)) error {
 func normalizeSpectrumLine(raw []byte, levelMin, levelMax int) []byte {
 	out := make([]byte, len(raw))
 	if levelMax <= levelMin {
-		// Default Icom scale is 0..160.
-		levelMin = 0
-		levelMax = 160
+		levelMin, levelMax = 0, 160
 	}
 	span := levelMax - levelMin
 	for i, b := range raw {
-		v := int(b)
-		if v <= levelMin {
-			out[i] = 0
-		} else if v >= levelMax {
-			out[i] = 255
-		} else {
-			out[i] = byte((v - levelMin) * 255 / span)
-		}
+		v := min(max(int(b), levelMin), levelMax)
+		out[i] = byte((v - levelMin) * 255 / span)
 	}
 	return out
 }

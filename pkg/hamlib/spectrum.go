@@ -6,15 +6,6 @@ package hamlib
 #include <stdlib.h>
 
 extern void hamlibRegisterSpectrumCB(RIG *rig, void *arg);
-extern int hamlibRigSupportsSpectrum(RIG *rig);
-extern int hamlibRigSpectrumScopeCount(RIG *rig);
-extern int hamlibRigSpectrumScopeAt(RIG *rig, int idx, int *idOut, const char **nameOut);
-extern int hamlibRigSpectrumModeCount(RIG *rig);
-extern int hamlibRigSpectrumModeAt(RIG *rig, int idx);
-extern int hamlibRigSpectrumSpanCount(RIG *rig);
-extern double hamlibRigSpectrumSpanAt(RIG *rig, int idx);
-extern int hamlibRigSpectrumAvgCount(RIG *rig);
-extern int hamlibRigSpectrumAvgAt(RIG *rig, int idx, int *idOut, const char **nameOut);
 */
 import "C"
 import (
@@ -27,14 +18,9 @@ const (
 	FuncSpectrum     = C.RIG_FUNC_SPECTRUM
 	FuncSpectrumHold = C.RIG_FUNC_SPECTRUM_HOLD
 
-	LevelSpectrumMode     = C.RIG_LEVEL_SPECTRUM_MODE
-	LevelSpectrumSpan     = C.RIG_LEVEL_SPECTRUM_SPAN
-	LevelSpectrumEdgeLow  = C.RIG_LEVEL_SPECTRUM_EDGE_LOW
-	LevelSpectrumEdgeHigh = C.RIG_LEVEL_SPECTRUM_EDGE_HIGH
-	LevelSpectrumSpeed    = C.RIG_LEVEL_SPECTRUM_SPEED
-	LevelSpectrumRef      = C.RIG_LEVEL_SPECTRUM_REF
-	LevelSpectrumAvg      = C.RIG_LEVEL_SPECTRUM_AVG
-	LevelSpectrumAtt      = C.RIG_LEVEL_SPECTRUM_ATT
+	LevelSpectrumMode = C.RIG_LEVEL_SPECTRUM_MODE
+	LevelSpectrumSpan = C.RIG_LEVEL_SPECTRUM_SPAN
+	LevelSpectrumRef  = C.RIG_LEVEL_SPECTRUM_REF
 )
 
 // SpectrumMode mirrors enum rig_spectrum_mode_e.
@@ -48,36 +34,34 @@ const (
 	SpectrumModeFixedScroll  SpectrumMode = C.RIG_SPECTRUM_MODE_FIXED_SCROLL
 )
 
+var spectrumModeNames = []struct {
+	mode SpectrumMode
+	name string
+}{
+	{SpectrumModeCenter, "center"},
+	{SpectrumModeFixed, "fixed"},
+	{SpectrumModeCenterScroll, "center_scroll"},
+	{SpectrumModeFixedScroll, "fixed_scroll"},
+}
+
 // String returns a short canonical name for a SpectrumMode.
 func (m SpectrumMode) String() string {
-	switch m {
-	case SpectrumModeCenter:
-		return "center"
-	case SpectrumModeFixed:
-		return "fixed"
-	case SpectrumModeCenterScroll:
-		return "center_scroll"
-	case SpectrumModeFixedScroll:
-		return "fixed_scroll"
-	default:
-		return "none"
+	for _, e := range spectrumModeNames {
+		if e.mode == m {
+			return e.name
+		}
 	}
+	return "none"
 }
 
 // ParseSpectrumMode converts a short canonical name back to SpectrumMode.
 func ParseSpectrumMode(s string) SpectrumMode {
-	switch s {
-	case "center":
-		return SpectrumModeCenter
-	case "fixed":
-		return SpectrumModeFixed
-	case "center_scroll":
-		return SpectrumModeCenterScroll
-	case "fixed_scroll":
-		return SpectrumModeFixedScroll
-	default:
-		return SpectrumModeNone
+	for _, e := range spectrumModeNames {
+		if e.name == s {
+			return e.mode
+		}
 	}
+	return SpectrumModeNone
 }
 
 // SpectrumScope describes one spectrum scope channel on a rig (e.g. 0=Main, 1=Sub).
@@ -86,25 +70,16 @@ type SpectrumScope struct {
 	Name string `json:"name"`
 }
 
-// SpectrumAvgMode describes a rig-supported spectrum averaging mode.
-type SpectrumAvgMode struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
-
 // SpectrumCaps summarizes a rig's declared spectrum scope capabilities.
 type SpectrumCaps struct {
-	Supported bool              `json:"supported"`
-	Scopes    []SpectrumScope   `json:"scopes,omitempty"`
-	Modes     []string          `json:"modes,omitempty"`
-	SpansHz   []float64         `json:"spans_hz,omitempty"`
-	AvgModes  []SpectrumAvgMode `json:"avg_modes,omitempty"`
-	CanHold   bool              `json:"can_hold"`
-	CanMode   bool              `json:"can_mode"`
-	CanSpan   bool              `json:"can_span"`
-	CanRef    bool              `json:"can_ref"`
-	CanSpeed  bool              `json:"can_speed"`
-	CanAvg    bool              `json:"can_avg"`
+	Supported bool            `json:"supported"`
+	Scopes    []SpectrumScope `json:"scopes,omitempty"`
+	Modes     []string        `json:"modes,omitempty"`
+	SpansHz   []float64       `json:"spans_hz,omitempty"`
+	CanHold   bool            `json:"can_hold"`
+	CanMode   bool            `json:"can_mode"`
+	CanSpan   bool            `json:"can_span"`
+	CanRef    bool            `json:"can_ref"`
 }
 
 // SpectrumLine is a Go-owned copy of a single Hamlib rig_spectrum_line delivery.
@@ -131,8 +106,7 @@ func goSpectrumCallback(handleVal C.uintptr_t, line *C.struct_rig_spectrum_line)
 	if handleVal == 0 || line == nil {
 		return C.RIG_OK
 	}
-	h := cgo.Handle(uintptr(handleVal))
-	r, ok := h.Value().(*Rig)
+	r, ok := cgo.Handle(uintptr(handleVal)).Value().(*Rig)
 	if !ok || r == nil {
 		return C.RIG_OK
 	}
@@ -148,10 +122,7 @@ func goSpectrumCallback(handleVal C.uintptr_t, line *C.struct_rig_spectrum_line)
 	if n <= 0 || line.spectrum_data == nil {
 		return C.RIG_OK
 	}
-	if n > C.HAMLIB_MAX_SPECTRUM_DATA {
-		n = C.HAMLIB_MAX_SPECTRUM_DATA
-	}
-	data := C.GoBytes(unsafe.Pointer(line.spectrum_data), C.int(n))
+	n = min(n, C.HAMLIB_MAX_SPECTRUM_DATA)
 
 	cb(SpectrumLine{
 		ID:                int(line.id),
@@ -164,74 +135,54 @@ func goSpectrumCallback(handleVal C.uintptr_t, line *C.struct_rig_spectrum_line)
 		SpanFreq:          float64(line.span_freq),
 		LowEdgeFreq:       float64(line.low_edge_freq),
 		HighEdgeFreq:      float64(line.high_edge_freq),
-		Data:              data,
+		Data:              C.GoBytes(unsafe.Pointer(line.spectrum_data), C.int(n)),
 	})
 	return C.RIG_OK
 }
 
 // SupportsSpectrum reports whether the opened rig declares spectrum scope support.
 func (r *Rig) SupportsSpectrum() bool {
-	if r == nil || r.handle == nil {
+	if r == nil || r.handle == nil || r.handle.caps == nil {
 		return false
 	}
-	return C.hamlibRigSupportsSpectrum(r.handle) != 0
+	c := r.handle.caps
+	return (uint64(c.has_set_func)&FuncSpectrum) != 0 || c.spectrum_scopes[0].name != nil
 }
 
-// GetSpectrumCaps reads the rig's static spectrum capabilities from Hamlib caps.
+// GetSpectrumCaps reads the rig's static spectrum capabilities directly from Hamlib rig_caps.
 func (r *Rig) GetSpectrumCaps() SpectrumCaps {
-	if r == nil || r.handle == nil {
+	if r == nil || r.handle == nil || r.handle.caps == nil {
 		return SpectrumCaps{}
 	}
-	setFuncs := r.HasSetFunc()
-	setLevels := r.HasSetLevel()
+	c := r.handle.caps
+	setFuncs := uint64(c.has_set_func)
+	setLevels := uint64(c.has_set_level)
 	caps := SpectrumCaps{
-		Supported: C.hamlibRigSupportsSpectrum(r.handle) != 0,
+		Supported: r.SupportsSpectrum(),
 		CanHold:   (setFuncs & FuncSpectrumHold) != 0,
 		CanMode:   (setLevels & LevelSpectrumMode) != 0,
 		CanSpan:   (setLevels & LevelSpectrumSpan) != 0,
 		CanRef:    (setLevels & LevelSpectrumRef) != 0,
-		CanSpeed:  (setLevels & LevelSpectrumSpeed) != 0,
-		CanAvg:    (setLevels & LevelSpectrumAvg) != 0,
 	}
 
-	scCount := int(C.hamlibRigSpectrumScopeCount(r.handle))
-	for i := 0; i < scCount; i++ {
-		var id C.int
-		var name *C.char
-		if C.hamlibRigSpectrumScopeAt(r.handle, C.int(i), &id, &name) != 0 && name != nil {
-			caps.Scopes = append(caps.Scopes, SpectrumScope{
-				ID:   int(id),
-				Name: C.GoString(name),
-			})
+	for _, sc := range c.spectrum_scopes {
+		if sc.name == nil {
+			break
 		}
+		caps.Scopes = append(caps.Scopes, SpectrumScope{ID: int(sc.id), Name: C.GoString(sc.name)})
 	}
-
-	mCount := int(C.hamlibRigSpectrumModeCount(r.handle))
-	for i := 0; i < mCount; i++ {
-		m := SpectrumMode(C.hamlibRigSpectrumModeAt(r.handle, C.int(i)))
-		if m != SpectrumModeNone {
-			caps.Modes = append(caps.Modes, m.String())
+	for _, m := range c.spectrum_modes {
+		sm := SpectrumMode(m)
+		if sm == SpectrumModeNone {
+			break
 		}
+		caps.Modes = append(caps.Modes, sm.String())
 	}
-
-	spCount := int(C.hamlibRigSpectrumSpanCount(r.handle))
-	for i := 0; i < spCount; i++ {
-		hz := float64(C.hamlibRigSpectrumSpanAt(r.handle, C.int(i)))
-		if hz > 0 {
-			caps.SpansHz = append(caps.SpansHz, hz)
+	for _, sp := range c.spectrum_spans {
+		if sp <= 0 {
+			break
 		}
-	}
-
-	avgCount := int(C.hamlibRigSpectrumAvgCount(r.handle))
-	for i := 0; i < avgCount; i++ {
-		var id C.int
-		var name *C.char
-		if C.hamlibRigSpectrumAvgAt(r.handle, C.int(i), &id, &name) != 0 && name != nil {
-			caps.AvgModes = append(caps.AvgModes, SpectrumAvgMode{
-				ID:   int(id),
-				Name: C.GoString(name),
-			})
-		}
+		caps.SpansHz = append(caps.SpansHz, float64(sp))
 	}
 
 	return caps
